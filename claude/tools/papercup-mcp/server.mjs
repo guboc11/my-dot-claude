@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import * as L from './lib.mjs';
 import { peerSend, peerSendFile } from './send.mjs';
 import { peerInbox, peerMark } from './inbox.mjs';
+import { serve } from '../mcp-relay/shared.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const log = (...a) => process.stderr.write(`[papercup-mcp] ${a.join(' ')}\n`);
@@ -130,50 +131,20 @@ const DISPATCH = {
   peer_mark: (a) => peerMark(a),
 };
 
-function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
-function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyErr(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-
-async function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'papercup-mcp', version: '0.1.0' } });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    try {
-      const text = await fn(params.arguments || {});
-      return reply(id, { content: [{ type: 'text', text: String(text) }] });
-    } catch (e) {
-      return reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true });
-    }
-  }
-  if (id != null) return replyErr(id, -32601, `Method not found: ${method}`);
-}
-
-// 진행 중 async 응답을 stdin 종료가 끊지 않도록 — 처리 끝나고 나서 종료.
-let inflight = 0;
-let stdinEnded = false;
-function maybeExit() { if (stdinEnded && inflight === 0) process.exit(0); }
-
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf('\n')) !== -1) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-    inflight++;
-    handle(msg).catch((e) => log('handle error:', e.message)).finally(() => { inflight--; maybeExit(); });
-  }
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다.
+// - onStdinEnd 'drain': 진행 중 async 응답(peer_list 3초 스캔, peer_send 의 발견·전송)을 stdin 종료가 끊지 않도록
+//   처리 중 호출이 끝난 뒤 종료한다(예전 inflight·maybeExit 와 같은 동작). 중계를 거치면 입력이 닫힐 때 중계가 먼저
+//   끝나므로 이 동작은 stdio 방식에만 해당한다. 공유 방식에서 교체될 때는 공통 모듈이 열린 연결의 요청을 끝까지
+//   처리한 뒤(연결이 모두 닫히거나 유예 120초) 끝난다.
+// - formatResult String: 예전처럼 도구의 반환값을 글로 바꿔 넣는다.
+// 그 밖의 글(「알 수 없는 도구: …」, 「Error: …」, 「Method not found: …」)·ping·해석 못 한 줄 로그는 공통 모듈의 기본값과 같다.
+serve({
+  serverInfo: { name: 'papercup-mcp', version: '0.1.0' },
+  tools: TOOLS,
+  dispatch: DISPATCH,
+  onStdinEnd: 'drain',
+  formatResult: String,
+  log,
+  startedLog: () => 'started.',
 });
-process.stdin.on('end', () => { stdinEnded = true; maybeExit(); });
-log('started.');

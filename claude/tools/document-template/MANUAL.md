@@ -8,6 +8,11 @@
 - 형식 스크립트: `.claude/tools/document-template/shapes/{shape}.mjs`
 - 형식 장부: `.claude/mcp-document-template/shapes.json`
 - 폴더별 정의: `.claude/mcp-document-template/{관리 대상 경로}/`
+- 실행 방식: `.mcp.json`·`.codex/config.toml`에 중계(`.claude/tools/mcp-relay/run.sh`)를 거쳐 실행하도록
+  등록돼 있다. 세션마다 작은 중계가 실행되고, 도구의 일은 프로젝트 폴더마다 한 벌만 실행되는 공유 프로세스
+  (`server.mjs --shared`)가 한다. `template_register`·`template_add`·`template_pack`은 프로세스 안에서 한 줄로
+  서서 차례로 실행된다. 입출력은 `../mcp-relay/shared.mjs`의 `serve()`가 맡고, `shared_process` 도구가 하나 더
+  보인다. 응답하지 않을 때 할 일과 되돌리는 법은 [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
 
 정의 이름은 관리 대상의 레포 상대경로와 같다. 예를 들어 `_AUDIT` 정의는
 `.claude/mcp-document-template/_AUDIT/`, `.claude/plans` 정의는

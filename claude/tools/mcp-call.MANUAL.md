@@ -15,15 +15,27 @@ node .claude/tools/mcp-call.mjs <서버> <도구> ['JSON' | @파일]
 
 윈도우 클로드 데스크탑처럼 레포 `.mcp.json`을 읽지 못하는 환경에서, **레포 클론만으로**
 자작 MCP 도구(document-template·task·server·notepad·reminder·docs·prototype)를 쓰게 해주는
-호출기다. 서버 목록은 `.mcp.json`의 stdio 등록을 그대로 따르고(이중 장부 없음), 커넥터
-등록이 필요 없으며, 도구가 업데이트되면 git pull이 전부다. 설계: `_ARCHIVED/_PLAN/2026-07-31-mcp-call/PLAN.md`.
+호출기입니다. 서버 목록은 `.mcp.json`의 stdio 등록을 그대로 따르고(이중 장부 없음), 커넥터
+등록이 필요 없으며, 도구가 업데이트되면 git pull이 전부입니다. 설계: `_ARCHIVED/_PLAN/2026-07-31-mcp-call/PLAN.md`.
 
-셸을 경유하지 않아 PowerShell·cmd·bash 어디서든 같은 명령으로 동작한다.
+등록이 중계 실행(`sh .claude/tools/mcp-relay/run.sh <server.mjs>`)인 서버는 이 호출기가 중계를 거치지 않고
+`node <server.mjs>`로 직접 실행합니다. 한 번 부르고 끝나는 호출이라 공유 프로세스를 켜지 않고, `sh`가 없는
+환경에서도 동작하며, 도구 목록에 중계의 `shared_process`가 나오지 않습니다. 중계 구조는
+[mcp-relay 매뉴얼](mcp-relay/MANUAL.md)에 있습니다.
+
+**호출기가 뜨는 것과 도구가 일을 받아주는 것은 다른 문제입니다.** 클론과 node만 있으면 이 호출기는
+어느 서버든 띄우고 `--tools`나 읽기 도구를 부를 수 있습니다. 다만 도구 쪽에 따로 조건이 있으면
+그것은 그것대로 걸립니다. task가 그렇습니다 — 작업을 받거나 고치려면 환경변수 `CMUX_SURFACE_ID`로
+부른 패널의 정체가 넘어와야 하고, 그 UUID가 해당 그룹 `members`에 등록돼 있어야 합니다. 없으면
+목록 조회는 되는데 `task_add`·`task_update`·`task_next`가 거절됩니다. 조건과 복구 방법은
+[task MCP 매뉴얼](task-mcp/MANUAL.md)에 있습니다.
+
+셸을 경유하지 않아 PowerShell·cmd·bash 어디서든 같은 명령으로 동작합니다.
 전제는 node 하나(묶기 도구는 git도 사용).
 
 ## 윈도우에서 쓰는 법 (기본 권장)
 
-JSON을 명령줄에 직접 쓰면 셸 따옴표 때문에 잘 깨진다. **인자를 파일에 쓰고 `@파일`로 넘겨라**:
+JSON을 명령줄에 직접 쓰면 셸 따옴표 때문에 잘 깨집니다. **인자를 파일에 쓰고 `@파일`로 넘기십시오**:
 
 ```powershell
 # 1) 인자 파일을 만든다 (에이전트라면 파일 쓰기 도구로)
@@ -33,12 +45,12 @@ JSON을 명령줄에 직접 쓰면 셸 따옴표 때문에 잘 깨진다. **인�
 node .claude\tools\mcp-call.mjs document-template template_add @args.json
 ```
 
-인자가 없는 도구는 그냥 부른다: `node .claude\tools\mcp-call.mjs document-template template_list`
+인자가 없는 도구는 그냥 부릅니다: `node .claude\tools\mcp-call.mjs document-template template_list`
 
 ## 도구별 사용법은 각 MANUAL로
 
-이 문서는 호출기만 다룬다. 무엇을 호출할지는 `--tools`로 훑고,
-자세한 규칙은 `.claude/tools/{도구명}/MANUAL.md`를 읽는다 (예: document-template은
+이 문서는 호출기만 다룹니다. 무엇을 호출할지는 `--tools`로 훑고,
+자세한 규칙은 `.claude/tools/{도구명}/MANUAL.md`를 읽습니다 (예: document-template은
 `.claude/tools/document-template/MANUAL.md`).
 
 ## 종료 코드
@@ -52,20 +64,25 @@ node .claude\tools\mcp-call.mjs document-template template_add @args.json
 
 ## 권한에 대하여 (알고 쓸 것)
 
-이 호출기는 하네스의 도구별 권한 관리를 우회한다 — **셸에서 node 실행이 허용되는 순간,
-등록된 도구 전부가 열리는 셈이다.** 정식 MCP 연결이 되는 환경(맥 CLI 등)에서는 정식 연결을
-쓰는 것이 기본이고, 이 호출기는 그게 안 되는 환경의 호환층이다. 파일을 만들거나 옮기는
-도구(template_add·template_pack·clause 계열 등)는 호출 뒤 결과를 눈으로 확인하고 쓴다.
+이 호출기는 하네스의 도구별 권한 관리를 우회합니다 — **셸에서 node 실행이 허용되는 순간,
+등록된 도구 전부가 열리는 셈입니다.** 정식 MCP 연결이 되는 환경(맥 CLI 등)에서는 정식 연결을
+쓰는 것이 기본이고, 이 호출기는 그것이 안 되는 환경의 호환층입니다. 파일을 만들거나 옮기는
+도구(template_add·template_pack·clause 계열 등)는 호출 뒤 결과를 눈으로 확인하고 씁니다.
 
 ## 개발 루프 용례 (이 레포에서)
 
 서버 코드를 고치는 중에는 정식 연결이 옛 코드를 물고 있어 재연결(/mcp)이 필요한데,
-mcp-call은 호출마다 새 프로세스를 띄우므로 **항상 방금 저장한 코드가 실행된다**.
-등록 전 서버도 경로로 바로 호출할 수 있다:
+mcp-call은 호출마다 새 프로세스를 띄우므로 **항상 방금 저장한 코드가 실행됩니다**.
+등록 전 서버도 경로로 바로 호출합니다:
 
 ```
 node .claude/tools/mcp-call.mjs .claude/tools/새도구-mcp/server.mjs --tools
 ```
+
+**코드를 바꾸는 것과 세션이 새 계약을 보는 것은 다른 일입니다.** `/mcp` 재연결은 서버 프로세스를
+새로 띄우지만, 세션이 이미 불러 둔 도구 스키마는 그대로 남기도 합니다. 정식 연결에서 옛 인자가
+보이면 세션을 다시 시작한 뒤, 이 호출기로 `--tools`를 찍어 실제 서버가 내주는 이름·인자와
+대조합니다. 호출기는 매번 새 프로세스라 언제나 지금 파일의 계약을 보여주므로 이 대조의 기준이 됩니다.
 
 ## 문제 해결
 

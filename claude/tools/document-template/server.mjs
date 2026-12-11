@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as lib from './lib.mjs';
+import { serve } from '../mcp-relay/shared.mjs';
 
 const SERVER_DIR = path.dirname(new URL(import.meta.url).pathname);
 const SHAPES_DIR = path.join(SERVER_DIR, 'shapes');
@@ -515,61 +516,45 @@ const TOOLS = [
   },
 ];
 
+// 목록을 정한 뒤 await 를 지나 파일을 옮기거나 쓰는 호출은 프로세스 안에서 한 줄로 세운다.
+// 공유 프로세스는 여러 세션의 요청을 함께 받는데, template_pack 은 scan 으로 옮길 목록을 정한 뒤 항목마다
+// git mv 를 기다리므로 두 pack 이 겹치면 같은 항목을 두 번 옮기려 한다. template_add 도 scan(동명 검사)과
+// create·INDEX 쓰기 사이에 await 가 있다. 예전에는 프로세스가 요청을 하나씩 처리해 생기지 않던 틈이다
+// (맥락 2번 4-3절). 같은 파일(INDEX)을 고치는 template_register 도 같은 줄에 세운다. 읽기만 하는 template_list 와,
+// await 뒤에 읽고 곧바로 쓰는(사이에 await 가 없는) shape_new·shape_register·readme_* 는 세우지 않는다.
+// 줄은 Promise 사슬이라 줄에 서 있는 동안에도 프로세스는 멈추지 않고 다른 요청에 답한다.
+let opLock = Promise.resolve();
+function serialized(fn) {
+  return (...args) => {
+    const run = opLock.then(() => fn(...args));
+    opLock = run.catch(() => {});
+    return run;
+  };
+}
+
 const DISPATCH = {
   shape_new: toolShapeNew,
   shape_register: toolShapeRegister,
-  template_register: toolRegister,
-  template_add: toolAdd,
-  template_pack: toolPack,
+  template_register: serialized(toolRegister),
+  template_add: serialized(toolAdd),
+  template_pack: serialized(toolPack),
   template_list: toolList,
   readme_set: toolReadmeSet,
   readme_remove: toolReadmeRemove,
 };
 
-const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-const result = (id, value) => send({ jsonrpc: '2.0', id, result: value });
-const error = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
-
-async function handle({ id, method, params }) {
-  if (method === 'initialize') {
-    return result(id, {
-      protocolVersion: params?.protocolVersion || '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'document-template', version: '0.1.0' },
-    });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return result(id, {});
-  if (method === 'tools/list') return result(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return result(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    try {
-      const text = await fn(params.arguments || {});
-      return result(id, { content: [{ type: 'text', text }] });
-    } catch (cause) {
-      return result(id, { content: [{ type: 'text', text: `Error: ${cause.message}` }], isError: true });
-    }
-  }
-  if (id != null) return error(id, -32601, `Method not found: ${method}`);
-}
-
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다. 지금까지의 동작을 그대로 넘긴다:
+// 해석하지 못한 줄에는 id null 의 -32700 오류 답(parseError: 'reply'), 입력이 닫혀도 바로 끝내지 않고
+// 처리 중이던 답을 마저 씀(onStdinEnd: 'drain' — 예전에는 end 처리기가 없어 할 일이 끝나면 프로세스가 끝났다).
+// 글(「알 수 없는 도구: …」, 「Error: …」, 「Method not found: …」)과 ping·기본 버전은 공통 모듈의 기본값과 같다.
 export function startServer() {
-  let buffer = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    buffer += chunk;
-    let newline;
-    while ((newline = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (!line) continue;
-      try {
-        void handle(JSON.parse(line));
-      } catch (cause) {
-        error(null, -32700, cause.message);
-      }
-    }
+  serve({
+    serverInfo: { name: 'document-template', version: '0.1.0' },
+    tools: TOOLS,
+    dispatch: DISPATCH,
+    parseError: 'reply',
+    onStdinEnd: 'drain',
   });
 }
 

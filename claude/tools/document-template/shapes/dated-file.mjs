@@ -92,7 +92,7 @@ export function scan(ctx) {
   return items.sort((left, right) => left.path.localeCompare(right.path));
 }
 
-export function tidy(ctx) {
+export async function tidy(ctx) {
   if (!fs.existsSync(ctx.target)) throw new Error(`대상 폴더 없음: ${ctx.target}`);
   const candidates = scan(ctx).filter((item) => !item.tidied && item.month);
   if (!candidates.length) throw new Error('미정리 0건 — 묶을 항목이 없습니다.');
@@ -100,7 +100,7 @@ export function tidy(ctx) {
   for (const item of candidates) {
     const from = item.path;
     const to = posix(path.join(item.month, item.name));
-    ctx.lib.gitMove(ctx.repo, path.join(ctx.target, from), path.join(ctx.target, to));
+    await ctx.lib.gitMove(ctx.repo, path.join(ctx.target, from), path.join(ctx.target, to));
     moved.push({ from, to });
   }
   return { moved };

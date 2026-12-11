@@ -29,7 +29,9 @@ SKILL_EXCLUDES=(
   ".trash"   # Claude 앱이 지운 동기화 스킬 보관
 )
 
-# tools 중 수집하지 않는 것 — 자작이 아닌 실행 파일·대용량 바이너리.
+# tools 중 수집하지 않는 것 — 자작이 아닌 실행 파일·대용량 바이너리·코드가 아닌 실행 기록.
 TOOL_EXCLUDES=(
   "obscura"  # 외부 브라우저 실행 파일 두 개(약 181MB)
+  "mcp-relay/bin"  # 중계 실행 파일(약 3.4MB) — run.sh 가 Go 소스에서 기기마다 빌드한다
+  "task-mcp/migrate/log"  # 이주 실행 기록 — 코드가 아니고 작업 그룹 이름이 들어 있어 공개 레포에 두지 않는다
 )

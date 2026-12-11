@@ -2,7 +2,8 @@
 // server-mcp — 무의존성 MCP stdio 서버 (세트 기반 로컬 개발 서버 오케스트레이션)
 //
 // 세트 = { 번호 K, env, 포트 블록 } 로 정의되는 로컬 서버 묶음. 필요한 앱만 기동.
-//   - 포트: base = 5200 + K*100. 오프셋 dibang+0 / guest+1 / landing+2 / admin+3 / api+80.
+//   - 포트: base = 5200 + K*100. 오프셋 dibang+0 / guest+1 / admin+3 / landing-mochung+4 / api+80.
+//     (오프셋 2는 삭제된 구 랜딩 자리라 비어 있다)
 //   - env(local/dev/prod)·주소는 "런치 시점 주입"으로 고정 (전역 .env 심볼릭 무시, 주입이 우선).
 //   - 장부: <project>/.claude/mcp-server/set-{K}/{app}.json  (앱 1개 = 파일 1개)
 //   - owner = 세트를 만든 패널(CMUX_SURFACE_ID). set_status 기본은 자기 owner 것만.
@@ -12,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execSync, execFileSync } from 'node:child_process';
 
 const OWNER = process.env.CMUX_SURFACE_ID || '';
 const log = (...a) => process.stderr.write(`[server-mcp] ${a.join(' ')}\n`);
@@ -24,15 +25,24 @@ function setsRoot() { return path.join(projectDir(), '.claude', 'mcp-server'); }
 function setDir(K) { return path.join(setsRoot(), `set-${K}`); }
 function appLedgerPath(K, app) { return path.join(setDir(K), `${app}.json`); }
 function appLogPath(K, app) { return path.join(setDir(K), `${app}.log`); }
-// 소스 트리 루트: 명시 경로(워크트리 등)가 있으면 그것, 없으면 프로젝트 기본(메인 체크아웃).
+// 소스 트리 루트: 워크트리 브랜치 이름 또는 경로, 생략하면 메인 체크아웃.
 // 장부는 항상 setsRoot()=projectDir() 한 곳에 모이고, 소스 트리만 이 root로 분기한다.
-function resolveSrcRoot(root) {
-  if (!root) return projectDir();
+function resolveSrcRoot(branch) {
+  if (!branch) return projectDir();
   // 상대경로는 projectDir()(메인 체크아웃) 기준으로 해석 — MCP 프로세스의 cwd(워크트리일 수 있음)에
   // 의존하지 않게. 절대경로면 path.resolve가 base를 무시하므로 그대로 쓰인다.
-  const abs = path.resolve(projectDir(), root);
-  if (!fs.existsSync(path.join(abs, 'apps'))) throw new Error(`root에 apps/ 없음: ${abs}`);
-  return abs;
+  const abs = path.resolve(projectDir(), branch);
+  if (fs.existsSync(path.join(abs, 'apps'))) return abs;
+  const worktrees = execFileSync('git', ['worktree', 'list', '--porcelain', '-z'], {
+    cwd: projectDir(), encoding: 'utf8',
+  });
+  for (const entry of worktrees.split('\0\0')) {
+    const fields = entry.split('\0');
+    if (!fields.includes(`branch refs/heads/${branch}`)) continue;
+    const root = fields.find((field) => field.startsWith('worktree '))?.slice('worktree '.length);
+    if (root && fs.existsSync(path.join(root, 'apps'))) return root;
+  }
+  throw new Error(`branch에 해당하는 워크트리 또는 apps/가 있는 경로를 찾지 못했습니다: ${branch}`);
 }
 
 // ---- 세트 모델 ----
@@ -40,15 +50,29 @@ function resolveSrcRoot(root) {
 const APPS = {
   'dibang-wedding': { offset: 0, kind: 'fe' },
   'guest-web': { offset: 1, kind: 'fe' },
-  'landing': { offset: 2, kind: 'fe' },
-  'admin': { offset: 3, kind: 'fe' }, // 세트0 전용(런타임 토글). Phase2에서 3그룹 주입 완성.
+  // offset 2 는 구 랜딩(apps/landing)이 쓰던 자리입니다. 그 앱은 2026-09-16 커밋 606eb89
+  // 「아무 버튼도 닿지 않는 페이지 13개와 구 랜딩을 걷어낸다」에서 삭제됐습니다. 없는 폴더에서
+  // 프로세스를 띄우면 spawn 이 ENOENT 를 내고 이 MCP 서버가 통째로 죽으므로 목록에서 뺐습니다.
+  // 자리는 비워 둡니다 — 다른 앱에 2 를 주면 기존 포트 약속이 어긋납니다.
+  'admin': { offset: 3, kind: 'fe' },
+  'landing-mochung': { offset: 4, kind: 'static' },
   'api': { offset: 80, kind: 'api' },
 };
-const FE_APPS = ['dibang-wedding', 'guest-web', 'landing'];
+const LOCAL_CLIENT_APPS = ['dibang-wedding', 'guest-web'];
+const SERVER_APPS = {
+  min: [...LOCAL_CLIENT_APPS],
+  'min+api': ['api', ...LOCAL_CLIENT_APPS],
+  'min+admin': [...LOCAL_CLIENT_APPS, 'admin'],
+  'min+landing': [...LOCAL_CLIENT_APPS, 'landing-mochung'],
+  'min+api+admin': ['api', ...LOCAL_CLIENT_APPS, 'admin'],
+  'min+api+landing': ['api', ...LOCAL_CLIENT_APPS, 'landing-mochung'],
+  'min+admin+landing': [...LOCAL_CLIENT_APPS, 'admin', 'landing-mochung'],
+  full: ['api', ...LOCAL_CLIENT_APPS, 'admin', 'landing-mochung'],
+};
 // env(사용자 표기) -> .env 파일 접미사 / go -env 값
 const ENV_SUFFIX = { local: 'localhost', dev: 'dev', prod: 'prod' };
 
-// 세트 0~7 = 5200~5699. 6000번대는 prototype playground 예약 대역(6100+N×10)이라 건너뛰고,
+// 세트 0~7의 블록 시작점 = 5200~5900. 6000번대는 prototype playground 예약 대역(6100+N×10)이라 건너뛰고,
 // 세트 8~17 = 7000~7999. 18+는 8000번대(api 8080·invitation-shell 8090)와 충돌하므로 금지.
 function basePort(K) {
   const n = Number(K);
@@ -58,14 +82,8 @@ function appPort(K, app) {
   if (!(app in APPS)) throw new Error(`알 수 없는 앱: ${app}`);
   return basePort(K) + APPS[app].offset;
 }
-function defaultApps(K) {
-  return Number(K) === 0
-    ? ['dibang-wedding', 'guest-web', 'landing', 'admin', 'api']
-    : ['dibang-wedding', 'guest-web', 'landing', 'api'];
-}
-
 // ---- .env 파싱 (KEY=VALUE, 주석/따옴표/export 처리) ----
-function parseEnvFile(file) {
+function parseEnvFile(file, expandVariables = false) {
   const out = {};
   let txt;
   try { txt = fs.readFileSync(file, 'utf8'); } catch { return out; }
@@ -77,8 +95,14 @@ function parseEnvFile(file) {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
+    const singleQuoted = val.startsWith("'");
     if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
       val = val.slice(1, -1);
+    }
+    // API의 기존 godotenv와 같이 파일 앞부분의 변수만 치환한다. 작은따옴표는 그대로 둔다.
+    if (expandVariables && !singleQuoted) {
+      val = val.replace(/(\\)?\$(\()?\{?([A-Z0-9_]+)?\}?/g,
+        (match, escaped, _paren, name) => escaped ? match.slice(1) : name ? (out[name] ?? '') : match);
     }
     out[key] = val;
   }
@@ -86,65 +110,54 @@ function parseEnvFile(file) {
 }
 
 // ---- 주입 계산 ----
-// FE: .env.<env>의 VITE_* 를 베이스로, 포트연동/상호참조 키만 세트 포트로 오버라이드.
-// admin은 예외(크로스-env 콘솔): 단일 .env에 LOCAL/DEV/PROD 3그룹 보관(use-env.sh 제외, 런타임 토글).
-//   → 매니저 결정 '정적 관례 매핑'으로 그룹 URL 고정 주입(아래 admin 블록 참조). env 인자 무관.
-function computeFeEnv(K, app, env, root = projectDir()) {
+// FE: 메인 체크아웃의 .env.<env>를 읽고, 포트연동/상호참조 키만 세트 포트로 오버라이드.
+function computeFeEnv(K, app, env, hasOwnApi) {
   const url = (a) => `http://localhost:${appPort(K, a)}`;
-  if (app === 'admin') {
-    // 정적 관례 매핑(매니저 결정 2026-07-14, 링크 병기로 개정 2026-07-15):
-    //   축 분리 — 토글 = 데이터 소스, 링크 = 화면 위치.
-    //   PROD → API만 set0 api(:5280, prod DB) 주입. 링크 키(GUEST/DIBANG)는 .env의
-    //          배포 URL 통과 — "PROD 토글 = 진짜 배포 링크". (이전: 링크까지 set0로 덮어
-    //          admin에 localhost 링크가 노출되는 혼란 → 제거.)
-    //   LOCAL → set1 블록(api 5380 / dibang 5300 / guest 5301)
-    //   DEV  → .env 그대로(주입 안 함) — dev Supabase 이전 보류라 배선 대상 없음(편차, DESIGN §9 명시).
-    //   SET  → admin이 뜬 세트 K의 로컬 FE 주소. FE가 배포 링크 옆에 [로컬 :52xx]를 병기하는 용도
-    //          (server-mcp 런치에서만 존재 — 전역 .env 실행 시엔 병기 링크 미노출).
-    //   Supabase(VITE_{ENV}_SUPABASE_*)는 그룹별 .env 값 유지. env 인자와 무관(관례 고정).
-    //   대상 세트가 안 떠 있으면 연결 실패로 자연 강등(옛 8080/8082 미기동 때와 동일).
-    const parsed = parseEnvFile(path.join(root, 'apps', 'admin', '.env'));
-    const base = {};
-    for (const [k, v] of Object.entries(parsed)) if (k.startsWith('VITE_')) base[k] = v;
-    const at = (setNo, a) => `http://localhost:${appPort(setNo, a)}`;
-    return {
-      ...base,
-      VITE_PROD_API_BASE_URL: at(0, 'api'),
-      // VITE_PROD_{GUEST,DIBANG}_BASE_URL : 주입 안 함(.env의 배포 URL 통과)
-      VITE_LOCAL_API_BASE_URL: at(1, 'api'),
-      VITE_LOCAL_DIBANG_BASE_URL: at(1, 'dibang-wedding'),
-      VITE_LOCAL_GUEST_BASE_URL: at(1, 'guest-web'),
-      // VITE_DEV_* : 주입 안 함(.env 유지)
-      VITE_SET_GUEST_BASE_URL: at(K, 'guest-web'), // 배포 링크 옆 [로컬] 병기용
-    };
-  }
   const suffix = ENV_SUFFIX[env];
-  const parsed = parseEnvFile(path.join(root, 'apps', app, `.env.${suffix}`));
+  const parsed = parseEnvFile(path.join(projectDir(), 'apps', app, `.env.${suffix}`));
   const base = {};
   for (const [k, v] of Object.entries(parsed)) if (k.startsWith('VITE_')) base[k] = v;
-  const override = { VITE_API_BASE_URL: url('api') };
+  const apiBaseUrl = hasOwnApi ? url('api') : 'http://localhost:5480';
+  const override = {
+    VITE_API_BASE_URL: apiBaseUrl,
+    ...(app === 'admin' ? { VITE_ENV_NAME: env } : {}),
+  };
   if (app === 'dibang-wedding') {
     override.VITE_GUEST_WEB_URL = url('guest-web');
     override.VITE_SITE_URL = url('dibang-wedding');
   } else if (app === 'guest-web') {
     override.VITE_DIBANG_URL = url('dibang-wedding');
     override.VITE_BASE_URL = url('guest-web');
+  } else if (app === 'admin') {
+    // 배포 링크 키는 env 파일 값을 보존하고, 같은 세트의 로컬 링크를 별도로 제공한다.
+    // local admin이 옛 5200대 주소로 링크하던 문제를 고친다 (2026-10-03).
+    override.VITE_LOCAL_GUEST_WEB_URL = url('guest-web');
+    override.VITE_LOCAL_DIBANG_URL = url('dibang-wedding');
   }
   return { ...base, ...override };
 }
 // 세트의 모든 FE origin (CORS 허용용). launch 여부와 무관하게 세트가 쓸 수 있는 전부.
 function setOrigins(K) {
-  const apps = FE_APPS.concat(Number(K) === 0 ? ['admin'] : []);
-  const origins = apps.map((a) => `http://localhost:${appPort(K, a)}`);
-  // admin은 세트0에만 뜨지만(관례) LOCAL 토글 시 세트1 api(:5380)를 호출한다(computeFeEnv at(1,'api')).
-  // 그래서 모든 세트 api가 세트0 admin origin(:5203)을 허용해야 그 크로스 콜의 CORS가 통과한다.
-  const admin0 = `http://localhost:${appPort(0, 'admin')}`;
-  if (!origins.includes(admin0)) origins.push(admin0);
-  return origins.join(',');
+  const n = Number(K);
+  const origins = new Set(
+    Object.keys(APPS)
+      .filter((app) => app !== 'api')
+      .map((app) => `http://localhost:${appPort(n, app)}`),
+  );
+  if (n === 2) {
+    for (let setNo = 3; setNo <= 17; setNo++) {
+      for (const app of LOCAL_CLIENT_APPS) origins.add(`http://localhost:${appPort(setNo, app)}`);
+    }
+  }
+  return [...origins].join(',');
 }
-// API: -env <suffix>로 .env.<suffix> 로드(godotenv), 세트 고유값만 process env로 오버라이드.
+// API: 메인 환경 파일을 주입한다. 기존 godotenv.Load처럼 이미 있는 OS env가 파일보다 우선하고,
+// 세트 고유값은 마지막에 덮는다. 코드의 cwd가 워크트리여도 환경 파일을 복사하지 않는다.
 function computeApiEnv(K, env, dbTarget) {
+  const parsed = parseEnvFile(path.join(projectDir(), 'apps', 'api', `.env.${ENV_SUFFIX[env]}`), true);
+  const base = Object.fromEntries(Object.entries(parsed).map(([key, value]) => [key, process.env[key] ?? value]));
   const inj = {
+    ...base,
     PORT: String(appPort(K, 'api')),
     ALLOWED_ORIGINS: setOrigins(K), // env=prod의 prod도메인 제한을 세트 localhost로 덮음
   };
@@ -157,13 +170,20 @@ function computeApiEnv(K, env, dbTarget) {
 }
 
 // ---- 실행 커맨드 ----
-function launchSpec(K, app, env, dbTarget, root = projectDir()) {
+function launchSpec(K, app, env, dbTarget, root, hasOwnApi) {
   const port = appPort(K, app);
   if (APPS[app].kind === 'fe') {
     return {
       cmd: 'pnpm', args: ['exec', 'vite', '--port', String(port), '--strictPort'],
       cwd: path.join(root, 'apps', app),
-      env: { ...process.env, ...computeFeEnv(K, app, env, root) },
+      env: { ...process.env, ...computeFeEnv(K, app, env, hasOwnApi) },
+      port,
+    };
+  }
+  if (APPS[app].kind === 'static') {
+    return {
+      cmd: 'python3', args: ['-m', 'http.server', String(port), '--directory', path.join('apps', app)],
+      cwd: root,
       port,
     };
   }
@@ -277,17 +297,27 @@ async function renderSet(K, showOwner) {
 }
 
 // ---- tool 구현 ----
-async function toolSetUp({ set, apps, env, db_branch, dry_run, root }) {
+// appSubset은 set_db_branch가 기존처럼 api만 재기동할 때 쓰는 내부 인자입니다.
+async function toolSetUp(args, appSubset) {
+  const { set, branch, db_branch, dry_run } = args;
   if (set == null) throw new Error('set(세트 번호)은 필수입니다.');
   const K = Number(set);
-  if (!Number.isInteger(K) || K < 0 || K > 17) throw new Error('set은 0~17 정수 — 0~7은 5200~5699, 8~17은 7000~7999 (6000번대는 prototype playground 예약이라 건너뜀, 18+는 8000번대 api·invitation-shell과 충돌).');
-  env = env || (K === 0 ? 'prod' : 'local'); // 세트0 기본 prod(확인용), 그외 local
-  if (!(env in ENV_SUFFIX)) throw new Error(`env는 local|dev|prod 중 하나. 받은 값: ${env}`);
-  let list = apps && apps.length ? apps : defaultApps(K);
-  for (const a of list) if (!(a in APPS)) throw new Error(`알 수 없는 앱: ${a}`);
+  if (!Number.isInteger(K) || K < 0 || K > 17) throw new Error('set은 0~17 정수 — 0~7은 5200~5900, 8~17은 7000~7900 (6000번대는 prototype playground 예약이라 건너뜀, 18+는 8000번대 api·invitation-shell과 충돌). data 기본값은 0번 prod, 1번 dev, 2번 이상 local이며 명시한 값이 우선합니다.');
+  if ('env' in args) throw new Error('set_up은 env 인자를 받지 않습니다. data: local·dev·prod 중 하나를 사용하십시오(생략 시 0번 prod, 1번 dev, 2번 이상 local).');
+  if ('apps' in args) throw new Error('set_up은 apps 대신 server 옵션을 받습니다.');
+  if ('root' in args) throw new Error('set_up은 root 대신 branch 옵션을 받습니다.');
+  const data = args.data === undefined ? (K === 0 ? 'prod' : K === 1 ? 'dev' : 'local') : args.data;
+  if (typeof data !== 'string' || !Object.hasOwn(ENV_SUFFIX, data)) throw new Error('data는 local·dev·prod 중 하나여야 합니다.');
+  const server = args.server === undefined ? (K <= 2 ? 'full' : 'min') : args.server;
+  if (typeof server !== 'string' || !Object.hasOwn(SERVER_APPS, server)) throw new Error(`server는 ${Object.keys(SERVER_APPS).join(' · ')} 중 하나여야 합니다.`);
+  const env = data;
+  const list = appSubset || SERVER_APPS[server];
 
   const dbTarget = db_branch ? `branch:${db_branch}` : (env === 'local' ? 'shared' : env);
-  const srcRoot = resolveSrcRoot(root); // 워크트리 경로 주어지면 그 트리에서 기동
+  const srcRoot = resolveSrcRoot(branch);
+  const hasOwnApi = list.includes('api') || pidAlive(readLedger(K, 'api')?.pid);
+  const sharedApiUp = hasOwnApi || await new Promise((res) => portListening(5480, res));
+  const sharedApiNote = sharedApiUp ? '' : '\n⚠ 자기 세트 api가 없고 세트2 api(:5480)도 미기동입니다. 5480을 자동 기동하지 않습니다.';
 
   // dry_run: 실제 기동/장부/Supabase 없이 계산된 포트·주입 계획만 반환(set0 비파괴 검증용).
   if (dry_run) {
@@ -297,15 +327,17 @@ async function toolSetUp({ set, apps, env, db_branch, dry_run, root }) {
       if (app === 'api') {
         const inj = computeApiEnv(K, env, dbTarget);
         lines.push(`  ${app.padEnd(15)} :${port}  go run . -env ${ENV_SUFFIX[env]}`);
-        lines.push(`      PORT=${inj.PORT}  ALLOWED_ORIGINS=${inj.ALLOWED_ORIGINS}${inj.DATABASE_URL ? '  DATABASE_URL=…/branch_' + dbTarget.slice('branch:'.length) : ''}`);
+        lines.push(`      주입 키(값 비공개): ${Object.keys(inj).sort().join(', ')}`);
+      } else if (APPS[app].kind === 'static') {
+        lines.push(`  ${app.padEnd(15)} :${port}  python3 -m http.server ${port} --directory apps/${app}  (주입 0키)`);
       } else {
-        const fe = computeFeEnv(K, app, env, srcRoot);
-        const shown = Object.entries(fe).filter(([k]) => !/ANON_KEY/.test(k)).sort();
-        lines.push(`  ${app.padEnd(15)} :${port}  vite  (주입 ${shown.length}키, ANON_KEY 마스킹)`);
-        for (const [k, v] of shown) lines.push(`      ${k}=${v}`);
+        const fe = computeFeEnv(K, app, env, hasOwnApi);
+        const keys = Object.keys(fe).sort();
+        lines.push(`  ${app.padEnd(15)} :${port}  vite  (주입 ${keys.length}키)`);
+        lines.push(`      주입 키(값 비공개): ${keys.join(', ')}`);
       }
     }
-    return lines.join('\n');
+    return `${lines.join('\n')}${sharedApiNote}`;
   }
 
   // 로컬 Supabase 필요 시 보장 (local + api 포함)
@@ -328,7 +360,7 @@ async function toolSetUp({ set, apps, env, db_branch, dry_run, root }) {
     if (busy) { skipped.push(`${app}(:${port} 이미 점유 — 다른 프로세스)`); continue; }
     let pid;
     try {
-      const spec = launchSpec(K, app, env, dbTarget, srcRoot);
+      const spec = launchSpec(K, app, env, dbTarget, srcRoot, hasOwnApi);
       pid = spawnDetached(spec, appLogPath(K, app));
     } catch (e) { skipped.push(`${app}(기동실패: ${e.message})`); continue; }
     writeLedger({
@@ -339,7 +371,7 @@ async function toolSetUp({ set, apps, env, db_branch, dry_run, root }) {
     });
     started.push(`${app}:${port}`);
   }
-  const head = `set-${K} [env=${env}] db=${dbTarget} — 기동: ${started.join(', ') || '(없음)'}${skipped.length ? `\n  스킵: ${skipped.join(', ')}` : ''}${sbNote}`;
+  const head = `set-${K} [env=${env}] db=${dbTarget} — 기동: ${started.join(', ') || '(없음)'}${skipped.length ? `\n  스킵: ${skipped.join(', ')}` : ''}${sbNote}${sharedApiNote}`;
   return `${head}\n\n${await renderSet(K, false)}\n\n(현황: set_status / 로그: set_logs{set:${K},app} / 종료: set_down{set:${K}})`;
 }
 
@@ -392,21 +424,14 @@ function toolSetLogs({ set, app, tail }) {
   return `[set-${set}/${app} 로그 마지막 ${n}줄]\n${lines.slice(-n).join('\n')}`;
 }
 
-async function toolSetEnv({ set, env }) {
-  if (set == null || !env) throw new Error('set, env는 필수입니다.');
-  if (!(env in ENV_SUFFIX)) throw new Error(`env는 local|dev|prod 중 하나.`);
-  const K = Number(set);
-  const recs = readSetRecords(K);
-  const apps = recs.map((r) => r.app);
-  if (!apps.length) throw new Error(`set-${K}에 실행 중인 앱이 없음. set_up을 먼저.`);
-  const root = recs[0].root; // 워크트리 소스면 그대로 유지해 재기동
-  await toolSetDown({ set: K });
-  return `env 전환 재기동 →\n${await toolSetUp({ set: K, apps, env, root })}`;
+async function toolSetEnv() {
+  throw new Error('set_env는 환경을 전환하지 않습니다. set_up의 data 옵션(local·dev·prod)으로 데이터 소스를 고르십시오. 생략 시 0번 prod, 1번 dev, 2번 이상 local입니다.');
 }
 
-// 형제 DB 복제(같은 로컬 postgres 클러스터 54322). auth/storage/public 통째 복제 → 그 세트 api를 격리 DB로.
+// 형제 DB 복제(같은 로컬 postgres 클러스터 54322). auth/storage/public 통째 복제 → 세트2 api를 격리 DB로.
+// 세트2 api를 공유하는 앱들이 같은 격리 DB를 쓴다.
 // prod/dev와 무관(로컬 전용). CREATE DATABASE TEMPLATE는 template 무접속 요구라 회피 → pg_dump|psql.
-async function toolSetDbBranch({ set, name, drop }) {
+async function toolSetDbBranch({ name, drop }) {
   if (!name) throw new Error('name(브랜치 이름)은 필수입니다.');
   const branchDb = `branch_${String(name).replace(/[^a-zA-Z0-9_]/g, '_')}`;
   const conn = `-h 127.0.0.1 -p 54322 -U postgres`;
@@ -431,20 +456,16 @@ async function toolSetDbBranch({ set, name, drop }) {
     dex(`export PGPASSWORD=postgres; psql -q -v ON_ERROR_STOP=0 -h 127.0.0.1 -U postgres -d ${branchDb} -f /tmp/${branchDb}.sql; rm -f /tmp/${branchDb}.sql`);
     note = `${branchDb} 생성+복제(auth/storage/public)`;
   }
-  // set 주어지면 그 세트 api를 branch로 재기동(로컬 전용 → env=local 고정, auth/storage 공유). 없으면 생성만.
+  // local 공용 api인 세트2를 branch로 재기동한다. 세트2가 꺼져 있으면 연결 명령만 안내한다.
+  const K = 2;
   let relaunch;
-  if (set != null) {
-    const K = Number(set);
-    const apiRec = readSetRecords(K).find((r) => r.app === 'api');
-    if (apiRec) {
-      await toolSetDown({ set: K, apps: ['api'] });
-      await toolSetUp({ set: K, apps: ['api'], env: 'local', db_branch: name, root: apiRec.root });
-      relaunch = `\nset-${K} api를 ${branchDb}로 재기동(env=local, auth/storage 공유).`;
-    } else {
-      relaunch = `\n(set-${K} api 미실행 — set_up{set:${K}, apps:["api"], env:"local", db_branch:"${name}"}로 연결)`;
-    }
+  const apiRec = readSetRecords(K).find((r) => r.app === 'api');
+  if (apiRec) {
+    await toolSetDown({ set: K, apps: ['api'] });
+    await toolSetUp({ set: K, data: 'local', server: 'min+api', db_branch: name, branch: apiRec.root }, ['api']);
+    relaunch = `\nset-${K} api를 ${branchDb}로 재기동(5480을 쓰는 앱에 적용, auth/storage 공유).`;
   } else {
-    relaunch = `\n(생성만 — set_up{apps:["api"], env:"local", db_branch:"${name}"}로 원하는 세트에 연결)`;
+    relaunch = `\n(set-${K} api 미실행 — set_up{set:${K}, server:"min+api", db_branch:"${name}"}로 연결)`;
   }
   return `${note}.${relaunch}`;
 }
@@ -453,16 +474,16 @@ async function toolSetDbBranch({ set, name, drop }) {
 const TOOLS = [
   {
     name: 'set_up',
-    description: '세트의 서버들을 기동한다. 포트 블록: 세트 0~7=5200+K*100, 8~17=7000+(K-8)*100 (6000번대는 prototype 예약이라 건너뜀). 블록에 앱별 오프셋(dibang+0/guest+1/landing+2/admin+3/api+80). env(local|dev|prod)·주소는 런치 시점 주입으로 고정(전역 .env 무시). apps 생략 시 기본(세트0=4앱+api, 그외=3앱+api). 앱 1개=detached 프로세스 1개+로그파일, 장부(.claude/mcp-server)에 기록.',
+    description: '세트 번호로 포트를 정한다. data는 local·dev·prod이고 생략 시 0번 prod, 1번 dev, 2번 이상 local이며 명시한 값이 우선한다. branch는 워크트리 브랜치 이름 또는 경로(기본 메인 체크아웃), server는 min에 api·admin·landing을 더하는 여덟 조합이다. server 기본은 세트0·1·2 full, 세트3 이상 min이다. 자기 세트 api가 있으면 +80, 없으면 5480에 연결하며 api를 FE보다 먼저 기동한다. 앱 오프셋은 dibang+0, guest+1, admin+3, landing-mochung+4, api+80이고 +2는 비어 있다. 각 앱을 detached 프로세스로 기동하고 로그와 장부를 남긴다.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: {
-        set: { type: 'integer', description: '세트 번호(0=매니저). 포트 블록 = 5200+set*100.' },
-        apps: { type: 'array', items: { type: 'string' }, description: "기동할 앱들(생략 시 기본). 예: ['dibang-wedding','api']" },
-        env: { type: 'string', enum: ['local', 'dev', 'prod'], description: '데이터 소스. 생략 시 세트0=prod, 그외=local.' },
+        set: { type: 'integer', minimum: 0, maximum: 17, description: '세트 번호. 포트 블록: 0~7은 5200+set*100, 8~17은 7000+(set-8)*100.' },
+        data: { type: 'string', enum: ['local', 'dev', 'prod'], description: '데이터 소스. 생략 시 0번 prod, 1번 dev, 2번 이상 local. 명시한 값이 세트 기본값보다 우선한다.' },
+        server: { type: 'string', enum: Object.keys(SERVER_APPS), description: 'min은 dibang-wedding·guest-web, landing은 landing-mochung. full은 다섯 앱 모두. 생략 시 0·1·2번 full, 3번 이상 min.' },
         db_branch: { type: 'string', description: '(Phase3) 격리 DB 이름. 지정 시 api DATABASE_URL을 그 브랜치로.' },
-        dry_run: { type: 'boolean', description: 'true면 실제 기동 없이 계산된 포트·주입 계획만 반환(비파괴 검증).' },
-        root: { type: 'string', description: '소스 트리 경로(워크트리 등). 생략 시 메인 체크아웃(CLAUDE_PROJECT_DIR). 장부는 항상 메인에 모이고 record.root로 소스를 추적한다. 예: .claude/worktrees/<name>' },
+        dry_run: { type: 'boolean', description: 'true면 실제 기동 없이 포트·주입 키 이름만 반환한다. 환경 변수 값은 출력하지 않는다.' },
+        branch: { type: 'string', description: '코드를 실행할 워크트리 브랜치 이름 또는 경로. 이름은 git worktree list --porcelain으로 찾고 상대경로는 메인 기준이다. 생략 시 메인 체크아웃(CLAUDE_PROJECT_DIR). env 파일과 장부는 branch와 상관없이 메인 것을 쓴다. 예: fix/perf-and-bug-hunt 또는 .claude/worktrees/perf-and-bug-hunt' },
       },
       required: ['set'],
     },
@@ -506,23 +527,22 @@ const TOOLS = [
   },
   {
     name: 'set_env',
-    description: '세트를 새 env로 재기동(down→up). 실행 중이던 앱 구성을 유지한 채 데이터 소스만 전환.',
+    description: '환경을 전환하지 않고 안내 오류만 반환한다. set_up의 data는 생략 시 0번 prod, 1번 dev, 2번 이상 local이며, 명시한 값이 우선한다.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: {
-        set: { type: 'integer', description: '세트 번호' },
-        env: { type: 'string', enum: ['local', 'dev', 'prod'], description: '전환할 데이터 소스' },
+        set: { type: 'integer', description: '기존 호출 형식을 유지하기 위한 세트 번호. 환경을 전환하지 않는다.' },
+        env: { type: 'string', enum: ['local', 'dev', 'prod'], description: '기존 호출 형식을 유지하기 위한 값. 환경을 전환하지 않는다.' },
       },
       required: ['set', 'env'],
     },
   },
   {
     name: 'set_db_branch',
-    description: '로컬 postgres(54322)를 형제 DB(branch_<name>)로 복제하고 그 세트 api를 격리 DB에 연결(env=local, auth/storage 공유). prod/dev 무관·로컬 전용. drop:true면 그 격리 DB 삭제.',
+    description: '로컬 postgres(54322)를 형제 DB(branch_<name>)로 복제하고 세트2 api를 격리 DB에 연결한다. 5480을 쓰는 앱들이 같은 격리 DB와 auth/storage를 공유한다. prod/dev와 무관하며 drop:true면 격리 DB를 삭제한다.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: {
-        set: { type: 'integer', description: '격리 DB에 연결할 세트(삭제만 할 땐 생략 가능)' },
         name: { type: 'string', description: '브랜치 이름 → branch_<name> DB' },
         drop: { type: 'boolean', description: 'true면 branch_<name> 삭제(연결 해제 후).' },
       },
@@ -556,7 +576,11 @@ async function handle(msg) {
     const fn = DISPATCH[params?.name];
     if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
     try {
-      const text = await fn(params.arguments || {});
+      const args = params.arguments || {};
+      const properties = TOOLS.find((tool) => tool.name === params.name).inputSchema.properties;
+      const unknown = Object.keys(args).filter((key) => !Object.hasOwn(properties, key));
+      if (unknown.length) throw new Error(`허용되지 않은 인자: ${unknown.join(', ')}. 허용 인자: ${Object.keys(properties).join(', ')}`);
+      const text = await fn(args);
       return reply(id, { content: [{ type: 'text', text }] });
     } catch (e) {
       return reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true });

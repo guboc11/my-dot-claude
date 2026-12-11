@@ -221,10 +221,11 @@ mcp 서버가 대화 원문 찾아주는 버튼이 있어야지
 
 - `.claude/tools/notepad-mcp/server.mjs` — **단일 파일, 의존성 0**(Node 표준 모듈만), JSON-RPC 직접 처리
 - `.claude/tools/notepad-mcp/MANUAL.md` — 매뉴얼
-- `.mcp.json` 등록:
+- `.mcp.json` 등록(2026-12-10 부터 중계를 거쳐 공유 프로세스로 실행. [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)):
   ```json
-  "notepad": { "type": "stdio", "command": "node", "args": [".claude/tools/notepad-mcp/server.mjs"] }
+  "notepad": { "type": "stdio", "command": "sh", "args": [".claude/tools/mcp-relay/run.sh", ".claude/tools/notepad-mcp/server.mjs"] }
   ```
+  입출력은 `../mcp-relay/shared.mjs`의 `serve()`가 맡고, 세션 ID 는 요청마다 `sessionId()`로 읽는다.
 
 **판단은 서버가 아니라 에이전트가 한다.** 서버는 파일을 쓰고 읽는 단순한 물건이고, "발췌 범위를 어디까지 잡을까" 같은 판단은 에이전트 몫이다. 그 규칙은 **도구 설명**에 심는다.
 
@@ -245,6 +246,8 @@ mcp 서버가 대화 원문 찾아주는 버튼이 있어야지
 표본에 `_`·공백이 없어 그 문자들은 미검증이므로, 슬러그로 못 찾으면 각 폴더의 `cwd` 필드를 훑는 폴백을 둔다.
 
 **현재 세션** — `CLAUDE_CODE_SESSION_ID` 환경변수가 가리키는 `{sid}.jsonl`. **다른 방법을 쓰지 않는다.**
+(2026-12-10 부터 공유 프로세스로 실행되므로, 서버는 프로세스의 환경변수가 아니라 중계가 그 요청과 함께 넘긴
+그 세션의 값을 `sessionId()`로 읽는다. 값은 같은 환경변수에서 온다.)
 
 > 초기 설계는 "가장 최근 수정된 jsonl"로 추정했으나 **실측에서 깨졌다.** 패널 여러 개가 동시에 도는 것이
 > 정상 운영 형태라 남이 방금 쓴 파일이 잡힌다 (2026-07-28 게이트 2: 다른 패널의 세션과 그 대화가 잡힘).

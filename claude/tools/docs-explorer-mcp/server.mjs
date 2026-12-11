@@ -14,9 +14,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { serve, yieldTimer } from '../mcp-relay/shared.mjs';
 
 const log = (...a) => process.stderr.write(`[docs-explorer] ${a.join(' ')}\n`);
 const HEADER_RE = /^(#{1,6})\s+(.+?)\s*$/;
@@ -43,10 +44,15 @@ function isFenceLine(line) {
   return line.startsWith('```', i);
 }
 
-function walkMarkdownPaths(root) {
+// 레포 md 전부를 도는 반복은 공유 프로세스의 다른 연결을 붙잡지 않도록 yieldIfDue() 로 차례를 내준다
+// (../mcp-relay/shared.mjs 의 yieldTimer). 이 반복들은 읽기만 하므로 내준 사이에 다른 요청이 끼어들어도
+// 결과가 섞이지 않는다.
+async function walkMarkdownPaths(root) {
+  const yieldIfDue = yieldTimer();
   const out = [];
   const pending = [root];
   while (pending.length > 0) {
+    await yieldIfDue();
     const dir = pending.pop();
     let entries = [];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
@@ -64,6 +70,26 @@ function walkMarkdownPaths(root) {
 
 function isNodeModulesPath(relativePath) {
   return relativePath.split('/').includes('node_modules');
+}
+
+// 외부 명령을 기다리지 않는 호출로 실행하고, 예전 동기 호출과 같은 꼴({ stdout, stderr, status, error })로 돌려준다.
+// 공유 프로세스는 여러 세션의 요청을 함께 받으므로, git 이 끝날 때까지 프로세스를 멈추면 그동안 다른 세션의
+// 호출이 모두 기다린다(맥락 1번 5-8절). 꼴을 맞춰 두어 run 을 주입하는 곳(테스트 포함)은 동기 함수를 그대로
+// 넘겨도 된다 — 받는 쪽이 await 하므로 값이든 Promise 든 같다.
+function runCommand(command, args, options) {
+  return new Promise((resolve) => {
+    execFile(command, args, options, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number') {
+        // 실행 자체가 실패함(명령 없음 등). 오류 글이 예전 동기 호출의 글과 같도록 머리말을 맞춘다.
+        if (typeof error.syscall === 'string' && error.syscall.startsWith('spawn ')) {
+          error.message = error.message.replace(/^spawn /, 'spawnSync ');
+        }
+        resolve({ error, status: null, stdout: stdout ?? '', stderr: stderr ?? '' });
+        return;
+      }
+      resolve({ error: undefined, status: error ? error.code : 0, stdout, stderr });
+    });
+  });
 }
 
 function gitMarkdownList(root, gitCommand, args, run) {
@@ -84,38 +110,40 @@ function listedMarkdownPaths(result) {
 
 // git 추적·미추적·.claude 무시 md를 한 카탈로그로 모은다.
 // git이 없거나 저장소가 아니면 Node 순회로 내려가 서버가 죽지 않는다.
-function collectMarkdownEntries(root = projectDir(), {
+async function collectMarkdownEntries(root = projectDir(), {
   gitCommand = 'git',
-  run = spawnSync,
+  run = runCommand,
 } = {}) {
-  const tracked = gitMarkdownList(root, gitCommand, ['--', '*.md'], run);
+  const tracked = await gitMarkdownList(root, gitCommand, ['--', '*.md'], run);
   if (tracked.error || tracked.status !== 0) {
-    return walkMarkdownPaths(root).map((relativePath) => ({ path: relativePath, trackingStatus: 'untracked' }));
+    return (await walkMarkdownPaths(root)).map((relativePath) => ({ path: relativePath, trackingStatus: 'untracked' }));
   }
 
-  const untracked = gitMarkdownList(root, gitCommand, ['--others', '--exclude-standard', '--', '*.md'], run);
-  const ignored = gitMarkdownList(root, gitCommand, ['--others', '--ignored', '--exclude-standard', '--', '.claude'], run);
+  const untracked = await gitMarkdownList(root, gitCommand, ['--others', '--exclude-standard', '--', '*.md'], run);
+  const ignored = await gitMarkdownList(root, gitCommand, ['--others', '--ignored', '--exclude-standard', '--', '.claude'], run);
   if (untracked.error || untracked.status !== 0 || ignored.error || ignored.status !== 0) {
-    return walkMarkdownPaths(root).map((relativePath) => ({ path: relativePath, trackingStatus: 'untracked' }));
+    return (await walkMarkdownPaths(root)).map((relativePath) => ({ path: relativePath, trackingStatus: 'untracked' }));
   }
 
+  const yieldIfDue = yieldTimer();
   const entries = new Map();
-  const add = (paths, trackingStatus) => {
+  const add = async (paths, trackingStatus) => {
     for (const relativePath of paths) {
+      await yieldIfDue();
       const file = path.join(root, ...relativePath.split('/'));
       if (!fs.existsSync(file)) continue; // 개명 중 index에만 남은 옛 경로는 읽을 문서가 아니다.
       if (!entries.has(relativePath)) entries.set(relativePath, { path: relativePath, trackingStatus });
     }
   };
-  add(listedMarkdownPaths(tracked), 'tracked');
-  add(listedMarkdownPaths(untracked), 'untracked');
-  add(listedMarkdownPaths(ignored).filter((relativePath) => relativePath.startsWith('.claude/')), 'ignored');
+  await add(listedMarkdownPaths(tracked), 'tracked');
+  await add(listedMarkdownPaths(untracked), 'untracked');
+  await add(listedMarkdownPaths(ignored).filter((relativePath) => relativePath.startsWith('.claude/')), 'ignored');
   return [...entries.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
 // 기존 호출처 호환: 바깥에는 계속 경로 배열을 돌려준다.
-function collectMarkdownPaths(root = projectDir(), options = {}) {
-  return collectMarkdownEntries(root, options).map((entry) => entry.path);
+async function collectMarkdownPaths(root = projectDir(), options = {}) {
+  return (await collectMarkdownEntries(root, options)).map((entry) => entry.path);
 }
 
 function normalizeMarkdownEntries(entries) {
@@ -135,9 +163,11 @@ function normalizeMarkdownEntries(entries) {
   return [...normalized.values()];
 }
 
-function loadLayerIndexes(root, markdownPaths) {
+async function loadLayerIndexes(root, markdownPaths) {
+  const yieldIfDue = yieldTimer();
   const indexes = new Map();
   for (const indexPath of markdownPaths.filter((file) => /^_[^/]+\/INDEX\.md$/.test(file))) {
+    await yieldIfDue();
     const layer = indexPath.slice(0, indexPath.indexOf('/'));
     const source = fs.readFileSync(path.join(root, ...indexPath.split('/')), 'utf8');
     const exact = new Set();
@@ -192,28 +222,32 @@ function makeDocumentRecord(root, relativePath, parsed, stat, indexStatus = '해
 }
 
 // 수집·파싱 층의 고정 경계. 나중에 SQLite로 바꿔도 도구 층은 이 레코드만 받는다.
-function collectDocuments(root = projectDir(), options = {}) {
-  const markdownEntries = collectMarkdownEntries(root, options);
+async function collectDocuments(root = projectDir(), options = {}) {
+  const markdownEntries = await collectMarkdownEntries(root, options);
   const markdownPaths = markdownEntries.map((entry) => entry.path);
-  const layerIndexes = loadLayerIndexes(root, markdownPaths);
-  return markdownEntries.map(({ path: relativePath, trackingStatus }) => {
+  const layerIndexes = await loadLayerIndexes(root, markdownPaths);
+  const yieldIfDue = yieldTimer();
+  const documents = [];
+  for (const { path: relativePath, trackingStatus } of markdownEntries) {
+    await yieldIfDue();
     const file = path.join(root, ...relativePath.split('/'));
-    return makeDocumentRecord(
+    documents.push(makeDocumentRecord(
       root,
       relativePath,
       parseDoc(file),
       fs.statSync(file),
       indexStatusForPath(relativePath, layerIndexes),
       trackingStatus,
-    );
-  });
+    ));
+  }
+  return documents;
 }
 
 // 관할 주제 자동 발견 — 프로젝트 루트의 `_*` 폴더 중 README.md를 가진 것.
 // 등록 절차 없음: 폴더에 README를 만들면 그 순간 주제가 된다 (주제명 = 폴더명에서 `_` 제거).
-function discoverTopics() {
+async function discoverTopics() {
   const root = projectDir();
-  const out = collectDocuments(root)
+  const out = (await collectDocuments(root))
     .filter((doc) => /^_[^/]+\/README\.md$/.test(doc.path))
     .map((doc) => ({
       topic: doc.folder.replace(/^_+/, ''),
@@ -225,9 +259,9 @@ function discoverTopics() {
 }
 
 // doc 인자 해석: ① 주제명("audit") ② 절대경로 ③ 상대경로(프로젝트 루트 기준). 폴더면 README.md.
-function resolveDoc(p) {
+async function resolveDoc(p) {
   if (!p) throw new Error('doc이 필요합니다 — 주제명(예: "audit") 또는 경로. 경로 지도는 map 도구로.');
-  const topics = discoverTopics();
+  const topics = await discoverTopics();
   const hit = topics.find((t) => t.topic === p);
   if (hit) return hit.file;
   let full = path.isAbsolute(p) ? p : path.join(projectDir(), p);
@@ -330,16 +364,16 @@ function formatOutline(file, doc) {
 }
 
 // 결과 문서들의 git 정보는 반드시 한 프로세스에 몰아 읽는다.
-function loadGitMetadata(paths, {
+async function loadGitMetadata(paths, {
   root = projectDir(),
   gitCommand = 'git',
-  run = spawnSync,
+  run = runCommand,
 } = {}) {
   const uniquePaths = [...new Set(paths.map(String))];
   const metadata = new Map(uniquePaths.map((file) => [file, { gitDate: null, revisionCount: 0 }]));
   if (uniquePaths.length === 0) return metadata;
 
-  const result = run(gitCommand, [
+  const result = await run(gitCommand, [
     'log', '--format=%x1e%aI', '--name-only', '-z', '--', ...uniquePaths,
   ], {
     cwd: root,
@@ -368,12 +402,12 @@ function attachGitMetadata(documents, metadata) {
   return documents.map((doc) => metadata.has(doc.path) ? { ...doc, ...metadata.get(doc.path) } : doc);
 }
 
-function attachTrackedGitMetadata(documents, loadGit = loadGitMetadata) {
+async function attachTrackedGitMetadata(documents, loadGit = loadGitMetadata) {
   const paths = documents
     .filter((doc) => doc.trackingStatus === 'tracked')
     .map((doc) => doc.path);
   if (paths.length === 0) return documents;
-  return attachGitMetadata(documents, loadGit(paths));
+  return attachGitMetadata(documents, await loadGit(paths));
 }
 
 function gitDateBounds(args) {
@@ -541,19 +575,19 @@ function visibleMapDocumentPaths(documents, folderPath) {
   return paths;
 }
 
-function toolMap(args = {}) {
+async function toolMap(args = {}) {
   const folderPath = normalizeMapPath(args.path);
   const sort = normalizeMapSort(args.sort);
   const bounds = gitDateBounds(args);
   const needsAllGit = sort === 'git' || hasGitDateBounds(bounds);
-  let documents = collectDocuments(projectDir());
+  let documents = await collectDocuments(projectDir());
   if (needsAllGit) {
-    documents = attachTrackedGitMetadata(documents);
+    documents = await attachTrackedGitMetadata(documents);
     documents = documents.filter((doc) => inGitDateBounds(doc, bounds));
   } else if (args.git === true) {
     const visiblePaths = new Set(visibleMapDocumentPaths(documents, folderPath));
     const visibleDocuments = documents.filter((doc) => visiblePaths.has(doc.path));
-    const withGit = new Map(attachTrackedGitMetadata(visibleDocuments).map((doc) => [doc.path, doc]));
+    const withGit = new Map((await attachTrackedGitMetadata(visibleDocuments)).map((doc) => [doc.path, doc]));
     documents = documents.map((doc) => withGit.get(doc.path) || doc);
   }
   const displayPath = folderPath ? `${folderPath}/` : '/';
@@ -562,8 +596,8 @@ function toolMap(args = {}) {
   return out.join('\n');
 }
 
-function toolOutline({ doc: p }) {
-  const file = resolveDoc(p);
+async function toolOutline({ doc: p }) {
+  const file = await resolveDoc(p);
   return formatOutline(file, parseDoc(file));
 }
 
@@ -586,9 +620,9 @@ function documentReadScope(file) {
   return [{ file, path: readDisplayPath(file), parsed: parseDoc(file) }];
 }
 
-function globalReadScope() {
+async function globalReadScope() {
   const root = projectDir();
-  return collectDocuments(root).map((document) => ({
+  return (await collectDocuments(root)).map((document) => ({
     file: path.join(root, ...document.path.split('/')),
     path: document.path,
     parsed: { sections: document.sections },
@@ -669,7 +703,7 @@ function readMatchedBlock(match) {
   return parsed.lines.slice(match.section.startLine - 1, endLine).join('\n').trim();
 }
 
-function toolRead({ doc: p, ids }) {
+async function toolRead({ doc: p, ids }) {
   if (!Array.isArray(ids) || ids.length === 0) throw new Error('ids 배열이 필요합니다 (예: ["definition"] 또는 ["1-1","2-3"])');
   const normalizedIds = ids.map(String);
   const hasDoc = p != null && String(p) !== '';
@@ -680,8 +714,8 @@ function toolRead({ doc: p, ids }) {
     }
   }
 
-  const file = hasDoc ? resolveDoc(p) : null;
-  const scope = hasDoc ? documentReadScope(file) : globalReadScope();
+  const file = hasDoc ? await resolveDoc(p) : null;
+  const scope = hasDoc ? documentReadScope(file) : await globalReadScope();
   const resolutions = normalizedIds.map((id) => resolveReadId(scope, id));
   const missing = resolutions.filter((resolution) => resolution.matches.length === 0).map((resolution) => resolution.id);
   const ambiguous = resolutions.some((resolution) => resolution.matches.length > 1);
@@ -875,11 +909,13 @@ function normalizeSearchQueryInput(value) {
   return { inputQueries, isArray: true };
 }
 
-function collectSearchResults(root, queries, scope, bounds, markdownEntries) {
+async function collectSearchResults(root, queries, scope, bounds, markdownEntries) {
   const results = [];
   const markdownPaths = markdownEntries.map((entry) => entry.path);
-  const layerIndexes = loadLayerIndexes(root, markdownPaths);
+  const layerIndexes = await loadLayerIndexes(root, markdownPaths);
+  const yieldIfDue = yieldTimer();
   for (const { path: relativePath, trackingStatus } of markdownEntries) {
+    await yieldIfDue();
     if (scope && relativePath !== scope && !relativePath.startsWith(`${scope}/`)) continue;
     const file = path.join(root, ...relativePath.split('/'));
     const stat = fs.statSync(file);
@@ -1011,16 +1047,27 @@ function toolSearch(args = {}, {
     showGit,
   });
   const offset = decodeSearchCursor(args.cursor, cursorKey);
-  const markdownEntries = normalizeMarkdownEntries(collectPaths(root));
-  let results = collectSearchResults(root, queries, scope, bounds, markdownEntries);
+  // 여기까지는 인자 검사다. 잘못된 인자는 예전처럼 호출하는 즉시 throw 하고, 수집부터는 기다리는 호출이다.
+  return searchResultsText({
+    args, root, queries, scope, bounds, gitBounds, needsAllGit, showGit, sort, offset, limit,
+    cursorKey, inputQueries, isArray, query, loadGit, collectPaths,
+  });
+}
+
+async function searchResultsText({
+  args, root, queries, scope, bounds, gitBounds, needsAllGit, showGit, sort, offset, limit,
+  cursorKey, inputQueries, isArray, query, loadGit, collectPaths,
+}) {
+  const markdownEntries = normalizeMarkdownEntries(await collectPaths(root));
+  let results = await collectSearchResults(root, queries, scope, bounds, markdownEntries);
   if (needsAllGit) {
-    results = attachTrackedGitMetadata(results, loadGit);
+    results = await attachTrackedGitMetadata(results, loadGit);
     results = results.filter((doc) => inGitDateBounds(doc, gitBounds));
   }
   results.sort(compareSearchResults(sort));
   let page = results.slice(offset, offset + limit);
   if (args.git === true && !needsAllGit) {
-    page = attachTrackedGitMetadata(page, loadGit);
+    page = await attachTrackedGitMetadata(page, loadGit);
   }
   const first = page.length === 0 ? 0 : offset + 1;
   const last = offset + page.length;
@@ -1048,12 +1095,12 @@ function toolSearch(args = {}, {
 
 const HISTORY_DEFAULT_LIMIT = 5;
 
-function loadFileHistory(relativePath, {
+async function loadFileHistory(relativePath, {
   root = projectDir(),
   gitCommand = 'git',
-  run = spawnSync,
+  run = runCommand,
 } = {}) {
-  const result = run(gitCommand, [
+  const result = await run(gitCommand, [
     'log', '--follow', '--format=%x1e%H%x00%aI%x00%s', '--', relativePath,
   ], {
     cwd: root,
@@ -1089,12 +1136,12 @@ function parseHistoryRange(value) {
   return { from, to };
 }
 
-function gitDiff(relativePath, fromHash, toHash, {
+async function gitDiff(relativePath, fromHash, toHash, {
   root = projectDir(),
   gitCommand = 'git',
-  run = spawnSync,
+  run = runCommand,
 } = {}) {
-  const result = run(gitCommand, [
+  const result = await run(gitCommand, [
     'diff', '--no-ext-diff', '--unified=3', fromHash, toHash, '--', relativePath,
   ], {
     cwd: root,
@@ -1112,23 +1159,23 @@ function textLineCount(text) {
   return text === '' ? 0 : text.split('\n').length;
 }
 
-function toolHistory(args = {}) {
-  const file = resolveDoc(args.doc);
+async function toolHistory(args = {}) {
+  const file = await resolveDoc(args.doc);
   const root = projectDir();
   const relativePath = repoRelative(root, file);
   if (relativePath.startsWith('../')) throw new Error('history는 현재 레포 안의 문서만 조회할 수 있습니다');
-  const trackingStatus = collectMarkdownEntries(root)
+  const trackingStatus = (await collectMarkdownEntries(root))
     .find((entry) => entry.path === relativePath)?.trackingStatus || 'untracked';
   if (trackingStatus !== 'tracked') {
     return `${relativePath} — Git 추적 안 됨 (${trackingStatus === 'ignored' ? '무시됨' : '미추적'}) · git 이력 조회 불가`;
   }
-  const entries = loadFileHistory(relativePath);
+  const entries = await loadFileHistory(relativePath);
   if (entries.length === 0) return `${relativePath} — git 이력 없음`;
 
   const range = parseHistoryRange(args.range);
   if (range) {
     if (range.to > entries.length) throw new Error(`이력 번호 범위 초과: 최신 번호는 ${entries.length}`);
-    const diff = gitDiff(relativePath, entries[range.from - 1].hash, entries[range.to - 1].hash);
+    const diff = await gitDiff(relativePath, entries[range.from - 1].hash, entries[range.to - 1].hash);
     const lineCount = textLineCount(diff);
     const heading = `${relativePath} — ${range.from}..${range.to} diff ${lineCount}줄`;
     if (args.confirm !== true) {
@@ -1267,52 +1314,17 @@ const TOOL_ORDER = ['map', 'search', 'outline', 'read', 'history'];
 const TOOLS = TOOL_ORDER.map((name) => TOOL_DEFINITIONS.find((tool) => tool.name === name));
 const DISPATCH = { map: toolMap, search: toolSearch, outline: toolOutline, read: toolRead, history: toolHistory };
 
-function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
-function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyErr(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-
-function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return reply(id, {
-      protocolVersion: params?.protocolVersion || '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'docs-explorer-mcp', version: '0.1.0' },
-    });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    try {
-      const text = fn(params.arguments || {});
-      return reply(id, { content: [{ type: 'text', text }] });
-    } catch (e) {
-      return reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true });
-    }
-  }
-  if (id != null) return replyErr(id, -32601, `Method not found: ${method}`);
-}
-
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다. 이 도구의 글과 기본값은 공통 모듈의 기본값과 같다
+// (「알 수 없는 도구: …」, 「Error: …」, 「Method not found: …」, ping 에 답함, 입력이 닫히면 바로 끝냄).
 function startServer() {
-  let buf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-      try { handle(msg); } catch (e) { log('handle error:', e.message); }
-    }
+  serve({
+    serverInfo: { name: 'docs-explorer-mcp', version: '0.1.0' },
+    tools: TOOLS,
+    dispatch: DISPATCH,
+    log,
+    startedLog: () => `started. projectDir=${projectDir()}`,
   });
-  process.stdin.on('end', () => process.exit(0));
-  log(`started. projectDir=${projectDir()}`);
 }
 
 const entryUrl = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';

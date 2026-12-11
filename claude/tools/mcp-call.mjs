@@ -50,7 +50,15 @@ function resolveServer(name) {
   if (entry.type !== 'stdio') {
     fail(`"${name}"은(는) ${entry.type} 방식이라 이 호출기의 대상이 아닙니다 (stdio 전용).\nstdio 서버: ${stdioNames.join(', ')}`, 2);
   }
-  return { command: entry.command, args: entry.args || [], label: name };
+  // 중계 등록(sh .claude/tools/mcp-relay/run.sh <server.mjs>)은 중계를 거치지 않고 node 로 서버 파일을 직접
+  // 실행한다. 한 번 부르고 끝나는 호출이라 공유 프로세스를 켤 까닭이 없고(켜면 남는다), sh 가 없는 환경에서도
+  // 돌며, 도구 목록에 중계의 버튼(shared_process)이 끼지 않아 등록을 바꾸기 전과 같은 결과가 나온다.
+  const args = entry.args || [];
+  if (entry.command === 'sh' && typeof args[0] === 'string' && args[0].replace(/\\/g, '/').endsWith('mcp-relay/run.sh')
+    && typeof args[1] === 'string' && args[1]) {
+    return { command: process.execPath, args: [args[1]], label: name };
+  }
+  return { command: entry.command, args, label: name };
 }
 
 // ── 인자 해석 (@파일이면 파일에서 — 셸 따옴표 우회) ───────────

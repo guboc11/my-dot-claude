@@ -1,14 +1,17 @@
 #!/usr/bin/env node
-// md-convert MCP — md 원본 → 인쇄용 pdf. stdio JSON-RPC (newline-delimited).
+// md-convert MCP — md 원본 → 인쇄용 pdf.
 // 변환 본체는 convert.mjs 의 convertFiles 를 그대로 재사용한다 (변환 로직 중복 구현 금지).
-// 골격: manage-env server.mjs 와 동일. 계획: _ARCHIVED/_PLAN/2026-08-01-md-convert-mcp/PLAN.md
+// 계획: _ARCHIVED/_PLAN/2026-08-01-md-convert-mcp/PLAN.md
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다.
+import { serve } from '../mcp-relay/shared.mjs';
 import { convertFiles } from './convert.mjs';
 
 const log = (...a) => console.error('[md-convert]', ...a);
 
-function toolConvertPdf({ files, topic, landscape }) {
-  // 의존성 부재 시 convertFiles 가 설치 명령 한 줄을 담아 throw → 아래 tools/call 이 그대로 반환
-  const { outDir, results } = convertFiles({ files, topic, landscape: !!landscape });
+async function toolConvertPdf({ files, topic, landscape }) {
+  // 의존성 부재 시 convertFiles 가 설치 명령 한 줄을 담아 throw → serve 가 「오류: …」로 그대로 반환
+  const { outDir, results } = await convertFiles({ files, topic, landscape: !!landscape });
   return [
     `폴더: ${outDir}`,
     ...results.map((r) => `생성: ${r.pdf} (${(r.bytes / 1024).toFixed(1)} KB)`),
@@ -43,49 +46,18 @@ const TOOLS = [
   },
 ];
 
-function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return {
-      protocolVersion: params?.protocolVersion || '2024-11-05',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'md-convert', version: '0.1.0' },
-    };
-  }
-  if (method === 'tools/list') {
-    return { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
-  }
-  if (method === 'tools/call') {
-    const tool = TOOLS.find((t) => t.name === params?.name);
-    if (!tool) return { content: [{ type: 'text', text: `없는 도구: ${params?.name}` }], isError: true };
-    try {
-      return { content: [{ type: 'text', text: tool.run(params?.arguments || {}) }] };
-    } catch (e) {
-      return { content: [{ type: 'text', text: `오류: ${e.message}` }], isError: true };
-    }
-  }
-  if (id === undefined) return undefined; // 알림(notifications/*)은 무응답
-  return { _error: { code: -32601, message: `unknown method: ${method}` } };
-}
-
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf('\n')) !== -1) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-    const result = handle(msg);
-    if (msg.id === undefined || result === undefined) continue;
-    const reply = result && result._error
-      ? { jsonrpc: '2.0', id: msg.id, error: result._error }
-      : { jsonrpc: '2.0', id: msg.id, result };
-    process.stdout.write(JSON.stringify(reply) + '\n');
-  }
+// md-convert 는 다른 도구와 글과 기본값이 조금 다르다. 바뀌면 세션이 보는 응답이 달라지므로 그대로 넘긴다.
+serve({
+  serverInfo: { name: 'md-convert', version: '0.1.0' },
+  defaultProtocolVersion: '2024-11-05',
+  tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+  dispatch: Object.fromEntries(TOOLS.map((t) => [t.name, t.run])),
+  ping: false, // 지금까지 ping 을 모르는 메서드로 답해 왔다
+  messages: {
+    unknownTool: (name) => `없는 도구: ${name}`,
+    toolError: (e) => `오류: ${e.message}`,
+    methodNotFound: (method) => `unknown method: ${method}`,
+  },
+  log,
+  startedLog: () => 'ready',
 });
-process.stdin.on('end', () => process.exit(0));
-log('ready');

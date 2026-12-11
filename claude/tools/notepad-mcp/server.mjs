@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serve, sessionId, yieldTimer } from '../mcp-relay/shared.mjs';
 
 const log = (...a) => process.stderr.write(`[notepad-mcp] ${a.join(' ')}\n`);
 
@@ -195,8 +196,11 @@ function transcriptDir() {
 // 정상 운영 형태라, 남이 방금 쓴 파일이 잡힌다. 남의 대화를 가리키는 메모는 note_source 를 통째로
 // 망가뜨리므로(발췌 대신 참조라는 설계의 뿌리), 추정 폴백을 두지 않는다.
 // 세션 ID를 못 얻으면 transcript·lines 를 비운다. 빈 칸은 정직하지만 틀린 참조는 오염이다.
+// 세션 ID 는 요청을 보낸 세션의 값이다(shared.mjs 의 sessionId). 공유 방식에서는 한 프로세스가 여러 세션의
+// 요청을 받으므로 프로세스 환경변수를 읽으면 처음 켠 세션의 값이나 빈 값이 나온다. stdio 방식에서는 지금처럼
+// 환경변수 CLAUDE_CODE_SESSION_ID 의 값이다. 빈 값이면 다른 방법으로 추정하지 않고 비운다(위 방침 그대로).
 function currentTranscript() {
-  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const sid = sessionId();
   if (!sid) return null;
   const dir = transcriptDir();
   if (!dir) return null;
@@ -498,7 +502,7 @@ function toolNoteRead(a) {
 }
 
 // 억지 키워드를 만들지 않는 근거가 이것이다 — 본문과 원본이 곧 검색 대상이다.
-function toolNoteSearch(a) {
+async function toolNoteSearch(a) {
   const q = String(a.query || '').trim();
   if (!q) throw new Error('찾을 낱말이 없습니다.');
   const limit = Number.isInteger(a.limit) && a.limit > 0 ? a.limit : 20;
@@ -517,12 +521,20 @@ function toolNoteSearch(a) {
   if (!a.deep) return out;
 
   // 대화 기록까지 훑는다. 히트한 파일·줄을 알려주어 그대로 note_add_conversation 으로 메모할 수 있게 한다.
+  // 대화 기록 여러 개를 동기로 읽는 반복이라, 공유 프로세스의 다른 연결을 붙잡지 않도록 파일마다·줄마다
+  // yieldIfDue() 로 차례를 내준다(정해진 간격이 지났을 때만 실제로 내준다). 읽기만 하므로 결과는 같다.
+  // 큰 파일 하나를 readFileSync 로 읽는 동안은 내줄 수 없다(그 시간은 파일 크기에 비례).
   const dir = transcriptDir();
   const found = [];
   if (dir) {
+    const yieldIfDue = yieldTimer();
     for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
+      await yieldIfDue();
       const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n');
       for (let i = 0; i < lines.length && found.length < limit; i++) {
+        // 줄은 수십만 개일 수 있어, 내줄 때가 아니면 await 자체를 하지 않는다(줄마다 생기는 마이크로태스크 비용)
+        const due = yieldIfDue();
+        if (due) await due;
         if (!lines[i] || !lines[i].toLowerCase().includes(needle)) continue;
         let o;
         try { o = JSON.parse(lines[i]); } catch { continue; }
@@ -769,53 +781,20 @@ const DISPATCH = {
   note_source: toolNoteSource,
 };
 
-function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
-function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyErr(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-
-function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return reply(id, {
-      protocolVersion: params?.protocolVersion || '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'notepad-mcp', version: '0.1.0' },
-    });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    return Promise.resolve()
-      .then(() => fn(params.arguments || {}))
-      .then((text) => reply(id, { content: [{ type: 'text', text }] }))
-      .catch((e) => reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true }));
-  }
-  if (id != null) return replyErr(id, -32601, `Method not found: ${method}`);
-}
-
-// 직접 실행할 때만 stdin을 문다. import 하면 함수만 쓸 수 있다(검증용).
+// 직접 실행할 때만 입출력을 시작한다. import 하면 함수만 쓸 수 있다(검증용).
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다. 이 도구의 글과 기본값은 공통 모듈의 기본값과 같다
+// (「알 수 없는 도구: …」, 「Error: …」, 「Method not found: …」, ping 에 답함, 입력이 닫히면 바로 끝냄).
 const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (IS_MAIN) {
-  let buf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-      try { handle(msg); } catch (e) { log('handle error:', e.message); }
-    }
+  serve({
+    serverInfo: { name: 'notepad-mcp', version: '0.1.0' },
+    tools: TOOLS,
+    dispatch: DISPATCH,
+    log,
+    startedLog: () => `started. notepad=${P.notepad()}`,
   });
-  process.stdin.on('end', () => process.exit(0));
-  log(`started. notepad=${P.notepad()}`);
 }
 
 export {

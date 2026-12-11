@@ -5,6 +5,7 @@
 // ★ 전 도구 공통 불변 원칙: 응답에 값을 싣지 않는다 — 이름·경로·명령문만. ★
 //   시크릿을 봐야 하면 env_reveal 이 준 명령을 사용자가 외부 터미널에서 실행한다.
 //   값을 넣는 도구는 없다(설계상 부재) — 값 파일은 사람이 에디터로 직접 편집한다.
+//   env_key_add 는 빈 자리만 만들고, env_key_move 는 키 순서만 바꾼다. 둘 다 값을 입력받지 않는다.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   SYNC_APPS, ALL_APPS, ENVS, SCHEMA_FILE, assertRepoRoot,
-  parseEnvFile, exampleKeys, schema, parseGuide, parseRenderYaml,
+  parseEnvFile, exampleKeys, schema, parseGuide, parseRenderYaml, ledgerLookup, ledgerStrangers, rewriteLedger, moveGuideKey,
 } from './lib.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -37,8 +38,7 @@ function toolEnvList({ env }) {
     for (const app of SYNC_APPS) {
       const sch = schema(REPO, app);
       const rows = exampleKeys(REPO, app).map((k) => {
-        const scoped = ledger.has(`${k}@${app}`);
-        const found = scoped || ledger.has(k);
+        const { found, scoped } = ledgerLookup(ledger, k, app);
         const flag = found ? (scoped ? '채워짐@앱한정' : '채워짐') : sch.get(k)?.required ? '비어있음(필수!)' : '비어있음(선택)';
         return `    ${k} — ${flag}`;
       });
@@ -106,7 +106,8 @@ function toolEnvInfo({ key }) {
     const ledger = parseEnvFile(p);
     const scopes = [...ledger.keys()].filter((k) => k === key || k.startsWith(`${key}@`));
     const stamp = fs.existsSync(p) ? fs.statSync(p).mtime.toISOString().slice(0, 10) : '-';
-    out.push(`값[${e}]: ${scopes.length ? `있음 (${scopes.join(', ')})` : '없음'} — 값 파일 갱신일 ${stamp}`);
+    const state = scopes.map((k) => `${k}${ledger.get(k).trim() === '' ? '(빈 값)' : ''}`).join(', ');
+    out.push(`값[${e}]: ${scopes.length ? `있음 (${state})` : '없음'} — 값 파일 갱신일 ${stamp}`);
   }
   const use = usages(key);
   out.push(`사용처: ${use.length ? use.join(' · ') : '(코드 직접 사용처 못 찾음 — 스키마 경유일 수 있음)'}`);
@@ -155,6 +156,71 @@ function toolEnvReveal({ key, env, app }) {
   ].join('\n');
 }
 
+const ledgerRefusal = (e, r) => (r.status === 'strangers'
+  ? `${e}.env 템플릿 밖 주석(줄: ${r.lines.join(', ')}) — 사람 메모를 guide.yaml 로 옮긴 뒤 다시 실행`
+  : r.status === 'failed' ? `${e}.env 무손실 가드 실패(${r.diff.join(', ')})` : `${e}.env 없음`);
+
+/** 값 파일에 빈 값 줄을, 앱 .env.example 에 키를 더한다. 값은 받지 않는다. 하나라도 막히면 아무것도 쓰지 않는다. */
+function toolEnvKeyAdd({ key, env, apps, scoped = false }) {
+  repoGuard();
+  if (!key || !/^[A-Z_][A-Z0-9_]*$/.test(key)) return `키 이름이 올바르지 않다: ${key}`;
+  const envs = env === 'all' ? ENVS : [env];
+  if (!envs.every((e) => ENVS.includes(e))) return `환경을 지정하라: env = localhost|dev|prod|all`;
+  if (!Array.isArray(apps) || !apps.length || !apps.every((a) => SYNC_APPS.includes(a))) return `앱을 지정하라: apps = ${SYNC_APPS.join('|')} 가운데 하나 이상`;
+  const notFit = apps.filter((a) => (a === 'api') === key.startsWith('VITE_'));
+  if (notFit.length) return `앱과 키 이름이 맞지 않는다: ${notFit.join(', ')} (프런트 키는 VITE_ 로 시작, api 키는 VITE_ 없이)`;
+  const names = scoped ? apps.map((a) => `${key}@${a}`) : [key];
+
+  for (const e of envs) {
+    const p = path.join(REPO, '.claude/mcp-manage-env', `${e}.env`);
+    if (!fs.existsSync(p)) return `아무것도 쓰지 않았다 — ${ledgerRefusal(e, { status: 'missing' })}`;
+    const ledger = parseEnvFile(p);
+    const taken = names.filter((n) => ledger.has(n));
+    if (taken.length) return `${e}.env 에 이미 있는 키라 아무것도 쓰지 않았다: ${taken.join(', ')} (값은 에디터로 수정)`;
+    const lines = ledgerStrangers(fs.readFileSync(p, 'utf8'));
+    if (lines.length) return `아무것도 쓰지 않았다 — ${ledgerRefusal(e, { status: 'strangers', lines })}`;
+  }
+
+  const out = [];
+  for (const e of envs) {
+    for (const n of names) {
+      const r = rewriteLedger(REPO, e, { addKey: n });
+      if (r.status !== 'written') return [...out, `중단 — ${ledgerRefusal(e, r)}`].join('\n');
+      out.push(`${e}.env: ${n}= 추가 (키 ${r.keyCount}개)`);
+    }
+  }
+  for (const a of apps) {
+    if (exampleKeys(REPO, a).includes(key)) { out.push(`apps/${a}/.env.example: 이미 있음`); continue; }
+    const p = path.join(REPO, 'apps', a, '.env.example');
+    const text = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+    fs.writeFileSync(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${key}=\n`);
+    out.push(`apps/${a}/.env.example: ${key}= 추가`);
+  }
+  const guided = parseGuide(REPO).has(key);
+  out.push('', '값은 사람이 에디터로 채운 뒤 env_sync. 빈 값은 분배되지 않는다.');
+  if (!guided) out.push('guide.yaml 에 항목이 없어 값 파일 「기타」 칸에 놓였다. 설명·민감도를 적으면 제자리로 간다.');
+  out.push('코드 스키마와 render.yaml 은 고치지 않았다 — env_check 로 남은 어긋남을 확인.');
+  return out.join('\n');
+}
+
+/** guide.yaml 에서 키 순서를 바꾸고 값 파일 셋을 그 순서로 다시 쓴다. */
+function toolEnvKeyMove({ key, before, after }) {
+  repoGuard();
+  if (Boolean(before) === Boolean(after)) return 'before 와 after 가운데 하나만 지정하라';
+  const anchor = before || after;
+  if (anchor === key) return '자기 자신을 기준으로 옮길 수 없다';
+  const m = moveGuideKey(REPO, key, anchor, before ? 'before' : 'after');
+  if (!m.moved) return `옮기지 않았다: ${m.reason}`;
+  const out = [`guide.yaml: ${key} 를 ${anchor} ${before ? '앞' : '뒤'}으로 옮김`];
+  for (const e of ENVS) {
+    const r = rewriteLedger(REPO, e);
+    out.push(r.status === 'written' ? `${e}.env: 재정렬 (키 ${r.keyCount}개)`
+      : r.status === 'same' ? `${e}.env: 변경 없음`
+      : `${e}.env: 건너뜀 — ${ledgerRefusal(e, r)}`);
+  }
+  return out.join('\n');
+}
+
 // ── MCP 배선 ─────────────────────────────────────────────
 
 const TOOLS = [
@@ -195,6 +261,35 @@ const TOOLS = [
       required: ['key', 'env'],
     },
     run: toolEnvReveal,
+  },
+  {
+    name: 'env_key_add',
+    description: '값 파일에 빈 값 키(KEY=)를, 앱 .env.example 에 키를 더한다. 값은 입력받지 않으며 이미 있는 키는 거절한다. 값은 사람이 에디터로 채운다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string' },
+        env: { type: 'string', description: 'localhost|dev|prod|all' },
+        apps: { type: 'array', items: { type: 'string' }, description: 'api|dibang-wedding|guest-web 가운데 하나 이상' },
+        scoped: { type: 'boolean', description: 'true 면 공유 KEY 대신 앱마다 KEY@앱 으로 더한다 (기본 false)' },
+      },
+      required: ['key', 'env', 'apps'],
+    },
+    run: toolEnvKeyAdd,
+  },
+  {
+    name: 'env_key_move',
+    description: 'guide.yaml 에서 키를 다른 키 앞이나 뒤로 옮기고 값 파일 셋을 그 순서로 다시 쓴다. 값은 응답에 싣지 않는다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string' },
+        before: { type: 'string', description: '이 키 앞으로 (after 와 함께 쓰지 않는다)' },
+        after: { type: 'string', description: '이 키 뒤로 (before 와 함께 쓰지 않는다)' },
+      },
+      required: ['key'],
+    },
+    run: toolEnvKeyMove,
   },
 ];
 

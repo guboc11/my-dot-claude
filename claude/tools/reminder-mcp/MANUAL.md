@@ -35,7 +35,8 @@ reminder_off →  파일 삭제        →  (매 턴) 훅이 읽을 게 없음  
 아무것도 출력하지 않는다. 출력이 없으면 컨텍스트에 아무것도 안 들어간다.
 **전부 실행되고 대부분 침묵**이 정확한 표현이다.
 
-세션 id는 에이전트가 넘기지 않는다. 서버가 `CLAUDE_CODE_SESSION_ID` 로 채운다.
+세션 id는 에이전트가 넘기지 않는다. 서버가 `CLAUDE_CODE_SESSION_ID` 로 채운다(공유 프로세스로
+실행되므로 프로세스의 환경변수가 아니라 중계가 요청과 함께 넘긴 그 세션의 값을 읽는다. 아래 「실행 방식」).
 손으로 넘기게 하면 남의 세션에 잘못 꽂는 실수가 가능하지만, 서버가 채우면 그 실수 자체가
 불가능하다. *부탁이 아니라 구조로 막는다.*
 
@@ -231,10 +232,19 @@ reminder_on{group: "coding"}                             그룹 통째로 켜기
 - 훅 stdin 에는 `session_id` 외에 `transcript_path`, `cwd`, `prompt_id`,
   `permission_mode`, `prompt` 도 온다(추후 확장 여지).
 
+## 실행 방식
+
+서버는 `.mcp.json`·`.codex/config.toml`에 중계(`.claude/tools/mcp-relay/run.sh`)를 거쳐 실행하도록
+등록돼 있다. 세션마다 작은 중계가 실행되고, 켜고 끄는 일은 프로젝트 폴더마다 한 벌만 실행되는 공유
+프로세스(`server.mjs --shared`)가 한다. 세션 id 는 요청마다 그 요청을 보낸 세션의 값으로 읽으므로, 켠
+리마인드는 지금처럼 부른 세션의 `sessions/{session_id}/` 에 놓이고 훅이 같은 폴더를 읽는다. 세션 id 가
+없으면(codex 등) 지금과 같은 오류로 거절한다. 훅(`hook.mjs`)은 Claude Code 가 세션마다 실행하므로 이 구조와
+무관하다. `shared_process` 도구가 하나 더 보인다. 응답하지 않을 때 할 일과 세션마다 node 로 실행하던 방식으로
+되돌리는 법은 [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
+
 ## 구현 메모
 
-무의존성 Node 단일 파일(`fs`, `path`, `url` 만), stdio JSON-RPC 2.0.
-`notepad-mcp` · `task-mcp` 골격 재사용.
+무의존성 Node(`fs`, `path`, `url` 만), JSON-RPC 2.0. 입출력은 `../mcp-relay/shared.mjs`의 `serve()`가 맡는다.
 
 서버 배선은 `import.meta.url === argv[1]` 가드 안에 있고 내부 함수를 export 한다 —
 테스트가 `toolOn` 등을 직접 불러 검증할 수 있게 하기 위함.

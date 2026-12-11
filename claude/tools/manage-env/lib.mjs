@@ -2,6 +2,7 @@
 // 불변 원칙: 여기 함수들은 값을 반환값 안에서만 다룬다 — 절대 출력(console)하지 않는다.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const SYNC_APPS = ['api', 'dibang-wedding', 'guest-web'];
@@ -136,11 +137,119 @@ export function parseRenderYaml(repo) {
   return services;
 }
 
-/** 값 파일에서 앱 기준 값 탐색: KEY@앱 → KEY 순. 반환은 값 유무만 필요할 때 has 로. */
+/** 값 파일에서 앱 기준 값 탐색: KEY@앱 → KEY 순. `KEY=` 처럼 빈 값은 없는 것으로 본다 —
+ *  빈 자리가 「채워짐」으로 잡히거나 공유 값을 가리지 않게. value 는 호출자 안에서만 쓴다. */
 export function ledgerLookup(ledger, key, app) {
-  if (ledger.has(`${key}@${app}`)) return { found: true, scoped: true };
-  if (ledger.has(key)) return { found: true, scoped: false };
-  return { found: false, scoped: false };
+  const filled = (k) => ledger.has(k) && ledger.get(k).trim() !== '';
+  if (filled(`${key}@${app}`)) return { found: true, scoped: true, value: ledger.get(`${key}@${app}`) };
+  if (filled(key)) return { found: true, scoped: false, value: ledger.get(key) };
+  return { found: false, scoped: false, value: undefined };
+}
+
+// ── 값 파일 재작성 (canonical = guide.yaml 순서) ─────────────────────────
+// 값 파일에 쓰기가 들어가는 유일한 지점 — 무손실 가드가 본체다:
+// 재작성 조립 결과의 파싱 맵(키→값)이 기대와 완전히 같지 않으면 절대 쓰지 않는다.
+// 주석 방침: 머리 주석·섹션 제목은 아래 템플릿이 관리. 사람 글은 guide.yaml 담당이므로
+// 템플릿 밖 주석 줄이 보이면 쓰지 않고 줄 위치만 돌려준다 (메모를 조용히 버리지 않기).
+
+const ledgerHeader = (envName) => [
+  `# .claude/mcp-manage-env/${envName}.env — ${envName} 환경 값의 단일 원천 (gitignore, 커밋 금지)`,
+  `# 편집은 이 파일에서만. 앱 폴더의 .env.${envName} 는 manage-env sync 가 만드는 생성물.`,
+  `# 표기: KEY=값 (공유 — example 에 이 키를 둔 모든 앱에 분배) / KEY@앱=값 (그 앱에만)`,
+  `# 순서: guide.yaml(canonical) — sync 가 자동 정렬. 사람 메모는 이 파일이 아니라 guide.yaml 에.`,
+];
+const COMMENT_ALLOW = [/^# \.claude\/(env|mcp-manage-env)\//, /^# 유래:/, /^# 편집/, /^# 표기:/, /^# 순서:/, /^# ─/, /^#\s*$/];
+
+/** 값 파일 원문에서 템플릿 밖 주석의 줄 번호를 찾는다. */
+export function ledgerStrangers(raw) {
+  return raw.split('\n').flatMap((line, i) => {
+    const t = line.trim();
+    return t.startsWith('#') && !COMMENT_ALLOW.some((re) => re.test(t)) ? [i + 1] : [];
+  });
+}
+
+/** 값 파일을 canonical 순서로 다시 쓴다. addKey 를 주면 빈 값 줄을 더한다. 값은 출력하지 않는다.
+ *  반환 status: missing(파일 없음) · strangers(템플릿 밖 주석, lines=줄 번호) · failed(가드, diff=키 목록) ·
+ *  same(변경 없음) · written(backup=백업 폴더). keyCount 는 쓴 뒤 키 개수. */
+export function rewriteLedger(repo, envName, { addKey, dropKey } = {}) {
+  const p = path.join(repo, '.claude/mcp-manage-env', `${envName}.env`);
+  if (!fs.existsSync(p)) return { status: 'missing' };
+  const raw = fs.readFileSync(p, 'utf8');
+
+  const strangers = ledgerStrangers(raw);
+  if (strangers.length) return { status: 'strangers', lines: strangers };
+
+  const expected = parseEnvText(raw);
+  if (addKey) expected.set(addKey, '');
+  const orderedKeys = canonicalSort(repo, [...expected.keys()]);
+  // 검증용 훼손 주입 지점 — "가드가 실제로 막는가"를 증명하기 위한 시험 전용
+  const emitKeys = dropKey ? orderedKeys.filter((k) => k !== dropKey) : orderedKeys;
+
+  const lines = ledgerHeader(envName);
+  const placed = new Set();
+  for (const sec of parseGuideSections(repo)) {
+    const secKeys = emitKeys.filter((k) => !placed.has(k) && sec.keys.includes(k.split('@')[0]));
+    if (!secKeys.length) continue;
+    lines.push('', `# ── ${sec.title} ──`);
+    for (const k of secKeys) { lines.push(`${k}=${expected.get(k)}`); placed.add(k); }
+  }
+  const rest = emitKeys.filter((k) => !placed.has(k));
+  if (rest.length) {
+    lines.push('', '# ── 기타 (guide.yaml 미등재 — check E·F항 확인) ──');
+    for (const k of rest) lines.push(`${k}=${expected.get(k)}`);
+  }
+  const assembled = lines.join('\n') + '\n';
+
+  // ★ 무손실 가드 — 전후 파싱 맵 완전 동일 아니면 쓰지 않는다 ★
+  const reparsed = parseEnvText(assembled);
+  const diff = [];
+  for (const k of expected.keys()) {
+    if (!reparsed.has(k)) diff.push(`${k}(소실)`);
+    else if (reparsed.get(k) !== expected.get(k)) diff.push(`${k}(값 변형)`);
+  }
+  for (const k of reparsed.keys()) if (!expected.has(k)) diff.push(`${k}(발생)`);
+  if (diff.length) return { status: 'failed', diff };
+
+  if (assembled === raw) return { status: 'same', keyCount: expected.size };
+  const backup = fs.mkdtempSync(path.join(os.tmpdir(), 'manage-env-reorder-'));
+  fs.copyFileSync(p, path.join(backup, `${envName}.env`));
+  fs.writeFileSync(p, assembled);
+  return { status: 'written', keyCount: expected.size, backup };
+}
+
+/** guide.yaml 에서 키 묶음 하나를 다른 키 앞·뒤로 옮긴다. 묶음은 키 줄부터 다음 키나 섹션 제목 전까지.
+ *  항목 내용이 그대로인지 다시 파싱해 대조하고, 같을 때만 쓴다. 반환: { moved, reason }. */
+export function moveGuideKey(repo, key, anchor, place) {
+  const p = path.join(repo, '.claude/mcp-manage-env/guide.yaml');
+  const lines = fs.readFileSync(p, 'utf8').split('\n');
+  const boundary = (l) => /^[A-Z_][A-Z0-9_]*:\s*$/.test(l) || /^# ─+.+?─+\s*$/.test(l);
+  const blockOf = (arr, k) => {
+    const start = arr.findIndex((l) => new RegExp(`^${k}:\\s*$`).test(l));
+    if (start < 0) return null;
+    let end = start + 1;
+    while (end < arr.length && !boundary(arr[end])) end++;
+    return [start, end];
+  };
+  const src = blockOf(lines, key);
+  if (!src) return { moved: false, reason: `guide.yaml 에 없는 키: ${key}` };
+  if (!blockOf(lines, anchor)) return { moved: false, reason: `guide.yaml 에 없는 기준 키: ${anchor}` };
+  const before = parseGuide(repo);
+  const block = lines.slice(src[0], src[1]);
+  if (block[block.length - 1]?.trim() !== '') block.push(''); // 파일 끝 묶음도 빈 줄로 나뉘게
+  const rest = [...lines.slice(0, src[0]), ...lines.slice(src[1])];
+  const dst = blockOf(rest, anchor);
+  rest.splice(place === 'before' ? dst[0] : dst[1], 0, ...block);
+  const text = rest.join('\n');
+  if (text === lines.join('\n')) return { moved: false, reason: '이미 그 자리에 있음' };
+
+  fs.writeFileSync(p, text);
+  const after = parseGuide(repo);
+  const same = after.size === before.size && [...before].every(([k, v]) => JSON.stringify(after.get(k)) === JSON.stringify(v));
+  if (!same) {
+    fs.writeFileSync(p, lines.join('\n'));
+    return { moved: false, reason: '옮긴 뒤 항목 내용이 달라져 되돌림' };
+  }
+  return { moved: true };
 }
 
 /** canonical 정렬 — 기준은 guide.yaml 의 키 등장 순서 (사람이 읽는 카탈로그와 값 파일의 한 줄 대응).

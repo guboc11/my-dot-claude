@@ -12,8 +12,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { execSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { serve } from '../mcp-relay/shared.mjs';
 
+const execFileAsync = promisify(execFile);
 const log = (...a) => process.stderr.write(`[prototype-mcp] ${a.join(' ')}\n`);
 
 const BASE_PORT = 6100;
@@ -26,34 +29,36 @@ function root() {
 }
 
 // 메인 체크아웃 루트 — 워크트리에서도 장부를 한 곳에 모으기 위한 기준점.
-function mainRoot() {
-  const out = execSync('git rev-parse --git-common-dir', { cwd: root(), encoding: 'utf8' }).trim();
-  return path.dirname(path.resolve(root(), out));
+// git 을 기다리지 않는 호출로 실행한다(공유 프로세스에서 다른 세션의 요청을 붙잡지 않게). 도구 함수는 맨 앞에서
+// 한 번 구해 장부 함수들에 넘긴다. 실패하면 예전과 같은 「Command failed: git rev-parse --git-common-dir …」 오류다.
+async function mainRoot() {
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--git-common-dir'], { cwd: root(), encoding: 'utf8' });
+  return path.dirname(path.resolve(root(), stdout.trim()));
 }
 
 const P = {
   docs: () => path.join(root(), '_PROTOTYPES'),
   routes: () => path.join(root(), 'apps', 'playground', 'src', 'prototypes'),
   playground: () => path.join(root(), 'apps', 'playground'),
-  ledgerDir: () => path.join(mainRoot(), '.claude', 'mcp-prototype'),
-  ledger: () => path.join(P.ledgerDir(), 'ledger.json'),
-  logs: () => path.join(P.ledgerDir(), 'logs'),
+  ledgerDir: (main) => path.join(main, '.claude', 'mcp-prototype'),
+  ledger: (main) => path.join(P.ledgerDir(main), 'ledger.json'),
+  logs: (main) => path.join(P.ledgerDir(main), 'logs'),
 };
 
 // ── 장부 ──────────────────────────────────────────────────────
 
-function loadLedger() {
-  try { return JSON.parse(fs.readFileSync(P.ledger(), 'utf8')); } catch { return { checkouts: {}, servers: {} }; }
+function loadLedger(main) {
+  try { return JSON.parse(fs.readFileSync(P.ledger(main), 'utf8')); } catch { return { checkouts: {}, servers: {} }; }
 }
-function saveLedger(ledger) {
-  fs.mkdirSync(P.ledgerDir(), { recursive: true });
-  fs.writeFileSync(P.ledger(), JSON.stringify(ledger, null, 2) + '\n');
+function saveLedger(main, ledger) {
+  fs.mkdirSync(P.ledgerDir(main), { recursive: true });
+  fs.writeFileSync(P.ledger(main), JSON.stringify(ledger, null, 2) + '\n');
 }
 
 // 체크아웃 번호: 메인=0 고정. 워크트리는 첫 할당 시 빈 번호 중 최소값(1+)을 받아 영구 기록.
-function myNumber(ledger) {
+function myNumber(ledger, main) {
   const me = root();
-  if (me === mainRoot()) return 0;
+  if (me === main) return 0;
   if (ledger.checkouts[me] != null) return ledger.checkouts[me];
   const used = new Set(Object.values(ledger.checkouts));
   let n = 1;
@@ -308,8 +313,9 @@ function toolNew({ name, form, goal }) {
 // ── 도구: proto_up / proto_down ───────────────────────────────
 
 async function toolUp() {
-  const ledger = loadLedger();
-  const n = myNumber(ledger);
+  const main = await mainRoot();
+  const ledger = loadLedger(main);
+  const n = myNumber(ledger, main);
   const port = portOf(n);
   const me = root();
 
@@ -331,8 +337,8 @@ async function toolUp() {
   ].find((p) => fs.existsSync(p));
   if (!viteBin) throw new Error(`vite 실행 파일 없음 (앱·루트 node_modules/.bin 모두) — 이 체크아웃에서 pnpm install 먼저`);
 
-  fs.mkdirSync(P.logs(), { recursive: true });
-  const logFile = path.join(P.logs(), `n${n}-${port}.log`);
+  fs.mkdirSync(P.logs(main), { recursive: true });
+  const logFile = path.join(P.logs(main), `n${n}-${port}.log`);
   const fd = fs.openSync(logFile, 'a');
   // --host: 같은 네트워크 기기(폰 등)에서도 시안을 확인할 수 있게 LAN에 연다
   const child = spawn(viteBin, ['--port', String(port), '--strictPort', '--host'], {
@@ -346,7 +352,7 @@ async function toolUp() {
   const ip = lanIP();
   const urls = { local: `http://localhost:${port}`, network: ip ? `http://${ip}:${port}` : null };
   ledger.servers[n] = { port, pid: child.pid, checkout: me, startedAt: new Date().toISOString(), urls };
-  saveLedger(ledger);
+  saveLedger(main, ledger);
 
   for (let i = 0; i < 40; i++) {
     await sleep(200);
@@ -363,15 +369,16 @@ async function toolUp() {
   // 실패 판정 — 살아 있으면 고아가 되지 않게 거둔다
   if (alive(child.pid)) { try { process.kill(-child.pid, 'SIGTERM'); } catch { try { process.kill(child.pid, 'SIGTERM'); } catch { /* 이미 죽음 */ } } }
   delete ledger.servers[n];
-  saveLedger(ledger);
+  saveLedger(main, ledger);
   let tail = '';
   try { tail = fs.readFileSync(logFile, 'utf8').split('\n').slice(-8).join('\n'); } catch { /* 로그 없으면 생략 */ }
   throw new Error(`기동 실패 (pid ${child.pid}) — 로그 끝부분:\n${tail}`);
 }
 
 async function toolDown() {
-  const ledger = loadLedger();
-  const n = myNumber(ledger);
+  const main = await mainRoot();
+  const ledger = loadLedger(main);
+  const n = myNumber(ledger, main);
   const cur = ledger.servers[n];
   if (!cur) return `내 자리(N${n})에 떠 있는 서버 없음`;
   if (cur.checkout !== root()) throw new Error(`N${n}의 서버는 다른 체크아웃(${cur.checkout}) 소유 — 건드리지 않는다`);
@@ -381,13 +388,13 @@ async function toolDown() {
     if (alive(cur.pid)) { try { process.kill(-cur.pid, 'SIGKILL'); } catch { /* 그룹 없음 */ } }
   }
   delete ledger.servers[n];
-  saveLedger(ledger);
+  saveLedger(main, ledger);
   return `종료 완료 — N${n} (port ${cur.port}, pid ${cur.pid}) 장부 정리됨`;
 }
 
 // ── 도구: proto_status ────────────────────────────────────────
 
-function toolStatus() {
+async function toolStatus() {
   const out = [];
 
   out.push(`■ 시안 목록 (${P.docs()})`);
@@ -414,8 +421,9 @@ function toolStatus() {
   }
 
   out.push('');
-  out.push('■ 서버 현황 (장부: ' + P.ledger() + ')');
-  const ledger = loadLedger();
+  const main = await mainRoot();
+  out.push('■ 서버 현황 (장부: ' + P.ledger(main) + ')');
+  const ledger = loadLedger(main);
   const entries = Object.entries(ledger.servers);
   if (entries.length === 0) out.push('(떠 있는 서버 없음)');
   for (const [n, s] of entries) {
@@ -1021,46 +1029,15 @@ const DISPATCH = {
   proto_done: toolDone,
 };
 
-function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
-function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyErr(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-
-function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return reply(id, {
-      protocolVersion: params?.protocolVersion || '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'prototype-mcp', version: '0.1.0' },
-    });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    return Promise.resolve()
-      .then(() => fn(params.arguments || {}))
-      .then((text) => reply(id, { content: [{ type: 'text', text }] }))
-      .catch((e) => reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true }));
-  }
-  if (id != null) return replyErr(id, -32601, `Method not found: ${method}`);
-}
-
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf('\n')) !== -1) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-    try { handle(msg); } catch (e) { log('handle error:', e.message); }
-  }
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다. 이 도구의 글과 기본값은 공통 모듈의 기본값과 같다
+// (「알 수 없는 도구: …」, 「Error: …」, 「Method not found: …」, ping 에 답함, 입력이 닫히면 바로 끝냄).
+// 공유 방식에서 opLock 은 프로세스 하나에 하나라, 같은 프로젝트(체크아웃)를 쓰는 모든 세션의 up/down·장부·
+// 매니페스트·설계서 쓰기가 한 줄로 선다. 읽기만 하는 도구(status·spec_show·build·done)와 proto_new 는 잡지 않는다.
+serve({
+  serverInfo: { name: 'prototype-mcp', version: '0.1.0' },
+  tools: TOOLS,
+  dispatch: DISPATCH,
+  log,
+  startedLog: () => `started. root=${root()}`,
 });
-process.stdin.on('end', () => process.exit(0));
-log(`started. root=${root()}`);

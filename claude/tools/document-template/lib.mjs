@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+// git 은 기다리지 않는 호출로 실행한다. 공유 프로세스는 여러 세션의 요청을 함께 받으므로 git 이 끝날 때까지
+// 프로세스를 멈추면 그동안 다른 세션의 호출이 모두 기다린다. 실패 글은 예전 동기 호출과 같은
+// 「Command failed: git …」 꼴이다.
+const execFileAsync = promisify(execFile);
 
 const ADDRESS_RE = /^\d+(?:-\d+)*$/;
 const NUMBERED_HEADER_RE = /^(\d+(?:-\d+)*)(?:\s+(.*))?$/;
@@ -306,17 +312,18 @@ function repoRelative(repo, file) {
   return relative;
 }
 
-function isGitTracked(repo, relative) {
+async function isGitTracked(repo, relative) {
   try {
-    execFileSync('git', ['-C', repo, 'rev-parse', '--is-inside-work-tree'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', repo, 'ls-files', '--error-unmatch', relative], { stdio: 'ignore' });
+    await execFileAsync('git', ['-C', repo, 'rev-parse', '--is-inside-work-tree']);
+    await execFileAsync('git', ['-C', repo, 'ls-files', '--error-unmatch', relative]);
     return true;
   } catch {
     return false;
   }
 }
 
-export function gitMove(repo, from, to) {
+// 기다리는 호출이 되면서 Promise 를 돌려준다. 부르는 쪽(shapes 의 tidy)은 await 한다.
+export async function gitMove(repo, from, to) {
   const source = path.resolve(from);
   const target = path.resolve(to);
   const sourceRelative = repoRelative(repo, source);
@@ -325,9 +332,9 @@ export function gitMove(repo, from, to) {
   if (fs.existsSync(target)) throw new Error(`목적지가 이미 있습니다: ${targetRelative}`);
 
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tracked = isGitTracked(repo, sourceRelative);
+  const tracked = await isGitTracked(repo, sourceRelative);
   if (tracked) {
-    execFileSync('git', ['-C', repo, 'mv', '--', sourceRelative, targetRelative], { encoding: 'utf8' });
+    await execFileAsync('git', ['-C', repo, 'mv', '--', sourceRelative, targetRelative], { encoding: 'utf8' });
   } else {
     fs.renameSync(source, target);
   }

@@ -148,7 +148,7 @@ function previousMonth(today) {
   return month === 1 ? `${year - 1}-12` : `${year}-${String(month - 1).padStart(2, '0')}`;
 }
 
-export function tidy(ctx) {
+export async function tidy(ctx) {
   if (!fs.existsSync(ctx.target)) throw new Error(`대상 폴더 없음: ${ctx.target}`);
   const currentMonth = ctx.today.slice(0, 7);
   const graceDays = Number.isInteger(ctx.config.tidy?.grace_days) ? ctx.config.tidy.grace_days : 4;
@@ -166,7 +166,7 @@ export function tidy(ctx) {
   for (const item of candidates) {
     const from = item.path;
     const to = posix(path.join(item.month, item.name));
-    ctx.lib.gitMove(ctx.repo, path.join(ctx.target, from), path.join(ctx.target, to));
+    await ctx.lib.gitMove(ctx.repo, path.join(ctx.target, from), path.join(ctx.target, to));
     moved.push({ from, to });
   }
   return { moved };

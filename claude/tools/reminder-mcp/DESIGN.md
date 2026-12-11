@@ -170,8 +170,9 @@ reminder_on{group:"coding"}
 
 ## 등록 3곳
 
-1. `.mcp.json` — stdio 서버 추가 (notepad와 같은 패턴):
-   `"reminder": { "type": "stdio", "command": "node", "args": [".claude/tools/reminder-mcp/server.mjs"] }`
+1. `.mcp.json` — stdio 서버 추가 (notepad와 같은 패턴). 2026-12-10 부터 중계를 거쳐 공유 프로세스로 실행한다
+   ([mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)):
+   `"reminder": { "type": "stdio", "command": "sh", "args": [".claude/tools/mcp-relay/run.sh", ".claude/tools/reminder-mcp/server.mjs"] }`
 2. `.claude/settings.json` — UserPromptSubmit의 기존 codegraph echo 옆에 추가:
    `{ "type": "command", "command": "node .claude/tools/reminder-mcp/hook.mjs" }`
 3. `.gitignore` — `.claude/mcp-reminders/sessions/`만 제외한다. 프리셋·그룹은 팀 공유 자료로 추적한다.

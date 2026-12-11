@@ -24,6 +24,14 @@ node .claude/tools/md-convert/convert.mjs 문서.md --topic 주제 [--landscape]
 
 `--out`을 주면 topic 기본 경로 대신 그 폴더에 쓴다.
 
+## 실행 방식
+
+MCP 도구는 `.mcp.json`·`.codex/config.toml`에 중계(`.claude/tools/mcp-relay/run.sh`)를 거쳐 실행하도록
+등록돼 있다. 세션마다 작은 중계가 실행되고, 변환은 프로젝트 폴더마다 한 벌만 실행되는 공유 프로세스
+(`server.mjs --shared`)가 한다. 도구 이름과 인자는 같고 `shared_process` 도구가 하나 더 보인다. 위의
+스크립트 직접 실행(`convert.mjs`)은 이와 무관하게 그대로다. 코드를 고친 뒤 반영되는 때, 응답하지 않을 때
+할 일, 세션마다 node 로 실행하던 방식으로 되돌리는 법은 [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
+
 ## 의존성 설치 (처음 만난 세션·새 기계의 자가 복구)
 
 의존성(marked·github-markdown-css)이 없으면 도구가 아래 한 줄을 안내하고 멈춘다 — 그대로 실행하면 된다 (자동 설치는 하지 않는다):
@@ -56,7 +64,7 @@ Chrome이 표준 경로에 없으면 환경변수 `MD_CONVERT_CHROME`로 실행 
 | 파일 | 역할 |
 |---|---|
 | `convert.mjs` | 변환 본체 (CLI + `convertFiles` export) — 사람과 MCP가 같은 본체를 쓴다 |
-| `server.mjs` | MCP 껍데기 — convertFiles 재사용, stdio JSON-RPC |
+| `server.mjs` | MCP 껍데기 — convertFiles 재사용. 입출력은 `../mcp-relay/shared.mjs`의 `serve()` |
 | `style.css` | 인쇄 덮어쓰기 (본 양식은 github-markdown-css) |
 | `package.json` | 의존성 격리 (marked·github-markdown-css) — 레포 앱 의존성과 무관 |
 

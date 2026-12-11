@@ -32,8 +32,12 @@
 
 ## 형식
 
-- 무의존성 Node stdio JSON-RPC 서버 (prototype-mcp·task-mcp와 같은 골격). 외부 패키지 0, MCP SDK 미사용.
-- **레포 내장**: `.claude/tools/notepad-mcp/server.mjs` + `.mcp.json` 등록 — 클론하면 팀원 클로드에 자동 연결.
+- 무의존성 Node JSON-RPC 서버. 외부 패키지 0, MCP SDK 미사용. 입출력은 `../mcp-relay/shared.mjs`의 `serve()`가 맡는다.
+- **레포 내장**: `.claude/tools/notepad-mcp/server.mjs` + `.mcp.json`·`.codex/config.toml` 등록 — 클론하면 팀원 클로드에 자동 연결.
+- **실행 방식**: 등록은 중계(`.claude/tools/mcp-relay/run.sh`)를 거친다. 세션마다 작은 중계가 실행되고, 메모를 쓰고
+  읽는 일은 프로젝트 폴더마다 한 벌만 실행되는 공유 프로세스(`server.mjs --shared`)가 한다. 세션 ID 는 요청마다 그
+  요청을 보낸 세션의 값으로 읽으므로, 메모의 대화 기록 참조는 지금처럼 부른 세션의 것이다. `shared_process` 도구가
+  하나 더 보인다. 응답하지 않을 때 할 일과 되돌리는 법은 [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
 - 읽기: 메모 파일 실시간 (**캐시 없음** — 사용자가 손으로 고친 내용이 즉시 반영된다).
 - **수정·삭제 도구 없음** — md 파일이라 사용자가 직접 고치고, 한 번 적힌 것은 지우지 않는다.
   `note_append`가 생겼지만 그건 **붙이기**지 고치기가 아니다. 이미 적힌 줄은 여전히 손대지 못한다.

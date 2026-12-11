@@ -18,7 +18,7 @@
 //
 // 실행: 레포 루트에서  node ~/.claude/tools/manage-env/check.mjs
 
-import { SYNC_APPS, ALL_APPS, ENVS, SERVICE_APP, assertRepoRoot, parseEnvFile, schema, parseGuide, parseRenderYaml, canonicalSort } from './lib.mjs';
+import { SYNC_APPS, ALL_APPS, ENVS, SERVICE_APP, assertRepoRoot, parseEnvFile, schema, parseGuide, parseRenderYaml, canonicalSort, ledgerLookup } from './lib.mjs';
 import path from 'node:path';
 
 const REPO = process.cwd();
@@ -48,7 +48,7 @@ export function runCheck() {
     for (const app of SYNC_APPS) {
       for (const [k, meta] of schema(REPO, app)) {
         if (!meta.required) continue;
-        if (!ledger.has(`${k}@${app}`) && !ledger.has(k)) {
+        if (!ledgerLookup(ledger, k, app).found) {
           findings.push(`B. [${env}/${app}] 필수 키의 값이 값 파일에 없음: ${k}`);
         }
       }
@@ -131,7 +131,7 @@ export function runCheck() {
     // (a) dev·prod 값 파일에 값 존재 (KEY 또는 KEY@* 아무거나)
     for (const env of ['dev', 'prod']) {
       const ledger = parseEnvFile(path.join(REPO, '.claude/mcp-manage-env', `${env}.env`));
-      const has = [...ledger.keys()].some((k) => k === key || k.startsWith(`${key}@`));
+      const has = [...ledger].some(([k, v]) => (k === key || k.startsWith(`${key}@`)) && v.trim() !== '');
       if (!has) findings.push(`B'. [${env}] 배포 필수 키 누락 (값 파일): ${key}`);
     }
     // (b) 이 키를 스키마에 가진 앱의 dev·prod Render 서비스에 선언 존재

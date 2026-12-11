@@ -251,10 +251,23 @@ history({ doc: "CLAUDE.md", range: "34..35", confirm: true })
 | `~/.claude/tools/docs-explorer-mcp/MANUAL.md` | 게이트 통과 뒤 동기화하는 사용자 스코프 매뉴얼 |
 
 프로젝트 사본을 먼저 검증한 뒤 서버와 매뉴얼만 사용자 스코프에 동기화한다. 서버 코드가 바뀌면
-장기 실행 중인 MCP는 재연결해야 한다.
+실행 중인 공유 프로세스는 새 세션이 연결하거나, `/mcp`로 재연결하거나, `shared_process`의 `restart`를
+부를 때 새 코드로 다시 켜진다(아래 「실행 방식」).
+
+## 실행 방식
+
+레포의 `.mcp.json`·`.codex/config.toml`에는 중계(`.claude/tools/mcp-relay/run.sh`)를 거쳐 실행하도록
+등록돼 있다. 세션마다 작은 중계가 실행되고, 문서를 읽는 일은 프로젝트 폴더마다 한 벌만 실행되는 공유
+프로세스(`server.mjs --shared`)가 한다. 도구 이름과 인자는 같고 `shared_process` 도구가 하나 더 보인다.
+문서를 읽는 반복은 다른 세션의 호출을 오래 붙잡지 않도록 중간중간 차례를 내준다. 코드를 고친 뒤 반영되는
+때, 응답하지 않을 때 할 일, 세션마다 node 로 실행하던 방식으로 되돌리는 법은
+[mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
 
 ## 설치
 
 ```text
 claude mcp add docs-explorer -- node .claude/tools/docs-explorer-mcp/server.mjs
 ```
+
+이 명령은 세션마다 node 로 실행하는 등록이다. `server.mjs`는 `../mcp-relay/shared.mjs`를 불러오므로,
+레포 밖(사용자 스코프 사본 등)에서 실행하려면 그 옆에 `mcp-relay/shared.mjs`도 함께 있어야 한다.

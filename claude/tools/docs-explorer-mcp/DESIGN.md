@@ -57,7 +57,7 @@ grep -n "### WeddingInfo" -A 14 _CURRENT_SHAPE/DOMAIN.md
 복수 매칭: WeddingInfo
 본문을 반환하지 않음 — 아래 문서 경로·주소·헤더에서 하나를 골라 다시 호출하세요.
 - _CURRENT_SHAPE/DOMAIN.md [4-2] WeddingInfo (값 객체)
-- .claude/campaigns/2026-q3-project-remodel/r3-run/w2-domain-diff.md [13-4] …
+- .claude/mcp-task-campaign/2026-q3-project-remodel/r3-run/w2-domain-diff.md [13-4] …
 ```
 
 후보가 둘이라 본문을 안 주고, 골라서 다시 부르면 그때 본문이 옵니다. **최소 두 번입니다.**

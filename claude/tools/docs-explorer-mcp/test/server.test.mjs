@@ -52,7 +52,7 @@ function withTempMarkdown(prefix, source, run) {
   }
 }
 
-function withTempProject(prefix, files, run) {
+async function withTempProject(prefix, files, run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   try {
     for (const [relativePath, source] of Object.entries(files)) {
@@ -60,17 +60,17 @@ function withTempProject(prefix, files, run) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, source);
     }
-    return run(root);
+    return await run(root);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
-function withProjectDir(root, run) {
+async function withProjectDir(root, run) {
   const previous = process.env.CLAUDE_PROJECT_DIR;
   process.env.CLAUDE_PROJECT_DIR = root;
   try {
-    return run();
+    return await run();
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_PROJECT_DIR;
     else process.env.CLAUDE_PROJECT_DIR = previous;
@@ -156,8 +156,8 @@ function collectHeaderBaseline() {
 }
 
 let catalog;
-function documents() {
-  catalog ||= collectDocuments(REPO);
+async function documents() {
+  catalog ||= await collectDocuments(REPO);
   return catalog;
 }
 
@@ -176,11 +176,11 @@ test('3-1 parser smoke: 첫 헤더를 제목으로 빼고 모든 일반 헤더�
   }
 });
 
-test('gate A/H: 추적·미추적·.claude 무시 md 전량과 상태를 인식한다', () => {
+test('gate A/H: 추적·미추적·.claude 무시 md 전량과 상태를 인식한다', async () => {
   const expectedEntries = expectedMarkdownEntries();
-  const actualEntries = collectMarkdownEntries(REPO);
+  const actualEntries = await collectMarkdownEntries(REPO);
   assert.deepEqual(actualEntries, expectedEntries);
-  assert.deepEqual(collectMarkdownPaths(REPO), expectedEntries.map((entry) => entry.path));
+  assert.deepEqual(await collectMarkdownPaths(REPO), expectedEntries.map((entry) => entry.path));
   assert.ok(actualEntries.some((entry) => /^\.claude\/tools\/[^/]+\/MANUAL\.md$/.test(entry.path)));
   assert.ok(actualEntries.some((entry) => entry.trackingStatus === 'ignored'));
   assert.ok(actualEntries.every((entry) => !isNodeModulesPath(entry.path)));
@@ -189,9 +189,9 @@ test('gate A/H: 추적·미추적·.claude 무시 md 전량과 상태를 인식�
   console.log(`tracking_status=tracked:${counts.tracked?.length || 0},untracked:${counts.untracked?.length || 0},ignored:${counts.ignored?.length || 0}`);
 });
 
-test('gate A: 서버 헤더와 코드블록 헤더모양 줄의 합이 원시 총계와 일치한다', () => {
-  const serverHeaders = documents().reduce((sum, doc) => sum + doc.headerCount, 0);
-  const fencedHeaderLike = documents().reduce((sum, doc) => sum + doc.fencedHeaderCount, 0);
+test('gate A: 서버 헤더와 코드블록 헤더모양 줄의 합이 원시 총계와 일치한다', async () => {
+  const serverHeaders = (await documents()).reduce((sum, doc) => sum + doc.headerCount, 0);
+  const fencedHeaderLike = (await documents()).reduce((sum, doc) => sum + doc.fencedHeaderCount, 0);
   const rawHeaderLike = countRawHeaderLike(expectedMarkdownPaths());
   assert.equal(serverHeaders + fencedHeaderLike, rawHeaderLike);
   console.log(`headers=${serverHeaders}`);
@@ -225,14 +225,14 @@ test('gate A: definition은 예약 주소이고 숫자 순번을 소비하지 �
   assert.equal(doc.sections.find((section) => section.title === '정의')?.address, '1');
 });
 
-test('gate A: git이 없으면 Node 파일 순회로 내려간다', () => {
-  const paths = collectMarkdownPaths(REPO, { gitCommand: '__onboarding_missing_git__' });
+test('gate A: git이 없으면 Node 파일 순회로 내려간다', async () => {
+  const paths = await collectMarkdownPaths(REPO, { gitCommand: '__onboarding_missing_git__' });
   assert.ok(paths.includes('CLAUDE.md'));
   assert.ok(paths.includes('.claude/tools/docs-explorer-mcp/MANUAL.md'));
   console.log(`fallback_documents=${paths.length}`);
 });
 
-test('gate A: 전수 수집의 세 쌍 중 최소 비율은 기준선의 2배 이내다', () => {
+test('gate A: 전수 수집의 세 쌍 중 최소 비율은 기준선의 2배 이내다', async () => {
   const pairs = [];
   for (let i = 0; i < 3; i++) {
     let startedAt = performance.now();
@@ -240,7 +240,7 @@ test('gate A: 전수 수집의 세 쌍 중 최소 비율은 기준선의 2배 �
     const baselineMs = performance.now() - startedAt;
 
     startedAt = performance.now();
-    const scanned = collectDocuments(REPO);
+    const scanned = await collectDocuments(REPO);
     const scanMs = performance.now() - startedAt;
 
     assert.equal(scanned.length, baseline.documentCount);
@@ -350,8 +350,8 @@ test('gate C read: doc 없이 CG 앵커를 대소문자 무시로 찾아 원문 
   assert.equal(mcpCall('read', { ids: ['cg-0241'] }), expected);
 });
 
-test('output polish read: 전역 앵커·헤더에는 출처를 붙이고 doc 명시 출력은 그대로다', () => {
-  withTempProject('docs-read-source-', {
+test('output polish read: 전역 앵커·헤더에는 출처를 붙이고 doc 명시 출력은 그대로다', async () => {
+  await withTempProject('docs-read-source-', {
     'guide.md': '# 안내\n\n<a id="CG-9801"></a>\n## [CG-9801] Unique Header\n고유 본문\n',
   }, (root) => {
     const source = '출처: guide.md [1] [CG-9801] Unique Header\n';
@@ -367,8 +367,8 @@ test('output polish read: 전역 앵커·헤더에는 출처를 붙이고 doc �
   });
 });
 
-test('output polish read: 다음 절 앵커 꼬리만 빼고 그 앵커 조회와 문서 끝 앵커는 보존한다', () => {
-  withTempProject('docs-read-anchor-tail-', {
+test('output polish read: 다음 절 앵커 꼬리만 빼고 그 앵커 조회와 문서 끝 앵커는 보존한다', async () => {
+  await withTempProject('docs-read-anchor-tail-', {
     'guide.md': [
       '# 안내',
       '',
@@ -394,8 +394,8 @@ test('output polish read: 다음 절 앵커 꼬리만 빼고 그 앵커 조회�
   });
 });
 
-test('gate C read: 전역 헤더 부분일치 복수는 동적 후보 집합만 반환한다', () => {
-  const expected = documents().flatMap((doc) => doc.sections
+test('gate C read: 전역 헤더 부분일치 복수는 동적 후보 집합만 반환한다', async () => {
+  const expected = (await documents()).flatMap((doc) => doc.sections
     .filter((section) => section.title.toLowerCase().includes('mcp'))
     .map((section) => ({ path: doc.path, address: section.address, title: section.title })))
     .sort((a, b) => a.path.localeCompare(b.path) || a.address.localeCompare(b.address));
@@ -537,10 +537,10 @@ test('gate C: 자체 픽스처에서 하위 문서 5개 초과는 접고 이하�
   }
 });
 
-test('gate C: map(_RESEARCH)는 바로 아래 날짜 폴더와 하위 합산 개수를 반환한다', () => {
+test('gate C: map(_RESEARCH)는 바로 아래 날짜 폴더와 하위 합산 개수를 반환한다', async () => {
   const output = mcpCall('map', { path: '_RESEARCH' });
   const expected = new Map();
-  for (const doc of documents().filter((item) => item.path.startsWith('_RESEARCH/'))) {
+  for (const doc of (await documents()).filter((item) => item.path.startsWith('_RESEARCH/'))) {
     const child = doc.path.slice('_RESEARCH/'.length).split('/')[0];
     if (child !== doc.fileName) expected.set(child, (expected.get(child) || 0) + 1);
   }
@@ -583,7 +583,7 @@ test('round2 map: 바로 아래 폴더가 12개를 넘는 경로는 2차 폴더�
   console.log(`round2_map_folded=${foldedParent.parent}:${foldedParent.children.size}`);
 });
 
-test('gate C: 네 정렬은 서로 다르고 각 정렬키의 내림차순과 일치한다', () => {
+test('gate C: 네 정렬은 서로 다르고 각 정렬키의 내림차순과 일치한다', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-map-sort-'));
   try {
     const fixtures = [
@@ -616,7 +616,7 @@ test('gate C: 네 정렬은 서로 다르고 각 정렬키의 내림차순과 �
     ]));
     assert.equal(new Set([...orders.values()].map((order) => order.join('\0'))).size, sorts.length);
 
-    const docs = collectDocuments(root);
+    const docs = await collectDocuments(root);
     const expected = new Map();
     const names = new Set(docs.map((doc) => `${doc.path.slice(0, doc.path.indexOf('/'))}/`));
     for (const sort of sorts) {
@@ -688,13 +688,13 @@ function searchResultMatchedQueries(output) {
   return matched;
 }
 
-function allSearchPages(args) {
+async function allSearchPages(args) {
   const paths = new Set();
   const matchedQueries = new Map();
   let cursor;
   let total = null;
   do {
-    const output = toolSearch({ ...args, limit: 100, ...(cursor ? { cursor } : {}) });
+    const output = await toolSearch({ ...args, limit: 100, ...(cursor ? { cursor } : {}) });
     const pageTotal = searchDocumentCount(output);
     total ??= pageTotal;
     assert.equal(pageTotal, total);
@@ -723,7 +723,7 @@ function searchResultKeys(output) {
   return keys;
 }
 
-test('3-4 search: 수정 날짜 조건과 줄 수 정렬을 함께 적용한다', () => {
+test('3-4 search: 수정 날짜 조건과 줄 수 정렬을 함께 적용한다', async () => {
   const population = gitMarkdownPaths();
   const modifiedFrom = new Date('2026-08-15T00:00:00').getTime();
   const modifiedTo = new Date('2026-08-15T23:59:59.999').getTime();
@@ -735,7 +735,7 @@ test('3-4 search: 수정 날짜 조건과 줄 수 정렬을 함께 적용한다'
     }))
     .filter((item) => item.modified >= modifiedFrom && item.modified <= modifiedTo)
     .sort((a, b) => b.lines - a.lines || a.path.localeCompare(b.path));
-  const output = toolSearch({
+  const output = await toolSearch({
     query: '업로드',
     scope: '_CRAFT_GUIDE',
     modifiedFrom: '2026-08-15',
@@ -747,11 +747,11 @@ test('3-4 search: 수정 날짜 조건과 줄 수 정렬을 함께 적용한다'
   assert.deepEqual(searchResultPaths(output), expected.slice(0, 5).map((item) => item.path));
 });
 
-test('3-5 git metadata: 결과 12개를 한 git 호출로 보강한다', () => {
+test('3-5 git metadata: 결과 12개를 한 git 호출로 보강한다', async () => {
   const paths = expectedSearchPaths('업로드').slice(0, 12);
   let calls = 0;
   const startedAt = performance.now();
-  const metadata = loadGitMetadata(paths, {
+  const metadata = await loadGitMetadata(paths, {
     root: REPO,
     run(command, args, options) {
       calls += 1;
@@ -767,9 +767,9 @@ test('3-5 git metadata: 결과 12개를 한 git 호출로 보강한다', () => {
   console.log(`git_metadata_ms=${elapsed.toFixed(1)}`);
 });
 
-test('3-5 git metadata: 기본 search는 이력 로더를 호출하지 않는다', () => {
+test('3-5 git metadata: 기본 search는 이력 로더를 호출하지 않는다', async () => {
   let calls = 0;
-  const output = toolSearch(
+  const output = await toolSearch(
     { query: '업로드', scope: '_CRAFT_GUIDE', limit: 2 },
     { loadGit() { calls += 1; return new Map(); } },
   );
@@ -777,10 +777,10 @@ test('3-5 git metadata: 기본 search는 이력 로더를 호출하지 않는다
   assert.ok(!output.includes(' · 커밋 '));
 });
 
-test('3-5 git metadata: 명시 search는 한 호출로 세 날짜를 나란히 표시한다', () => {
+test('3-5 git metadata: 명시 search는 한 호출로 세 날짜를 나란히 표시한다', async () => {
   let calls = 0;
   let requestedPaths = [];
-  const output = toolSearch(
+  const output = await toolSearch(
     { query: '업로드', scope: '_CRAFT_GUIDE', limit: 2, git: true },
     {
       loadGit(paths) {
@@ -804,15 +804,15 @@ test('3-5 git metadata: map 명시 요청도 펼친 문서에 git 정보를 붙�
   assert.match(output, /README\.md[^\n]+· 커밋 \d{4}-\d{2}-\d{2} · \d+회/);
 });
 
-test('3-5 git metadata: git 부재는 명시 요청에서 원인을 반환한다', () => {
-  assert.throws(
+test('3-5 git metadata: git 부재는 명시 요청에서 원인을 반환한다', async () => {
+  await assert.rejects(
     () => loadGitMetadata(['CLAUDE.md'], { root: REPO, gitCommand: '__onboarding_missing_git__' }),
     /git 정보를 읽을 수 없습니다/,
   );
 });
 
-test('3-6 history: 실제 git 이력을 최초 1번부터 매겨 전체와 최근 5건을 반환한다', () => {
-  const history = loadFileHistory('CLAUDE.md', { root: REPO });
+test('3-6 history: 실제 git 이력을 최초 1번부터 매겨 전체와 최근 5건을 반환한다', async () => {
+  const history = await loadFileHistory('CLAUDE.md', { root: REPO });
   const all = mcpCall('history', { doc: 'CLAUDE.md', limit: 'all' });
   const allRows = all.split('\n').filter((line) => /^\d+  \d{2}-\d{2}  /.test(line));
   assert.equal(allRows.length, history.length);
@@ -826,8 +826,8 @@ test('3-6 history: 실제 git 이력을 최초 1번부터 매겨 전체와 최�
   console.log(`claude_history_count=${history.length}`);
 });
 
-test('3-6 history: range는 먼저 줄 수만 알리고 confirm에서 지정 파일 diff만 반환한다', () => {
-  const history = loadFileHistory('CLAUDE.md', { root: REPO });
+test('3-6 history: range는 먼저 줄 수만 알리고 confirm에서 지정 파일 diff만 반환한다', async () => {
+  const history = await loadFileHistory('CLAUDE.md', { root: REPO });
   const range = `${history.length - 1}..${history.length}`;
   const preview = mcpCall('history', { doc: 'CLAUDE.md', range });
   const expectedLines = Number(/diff (\d+)줄/.exec(preview)?.[1]);
@@ -845,12 +845,12 @@ test('3-6 history: range는 먼저 줄 수만 알리고 confirm에서 지정 파
   console.log(`history_diff_lines=${expectedLines}`);
 });
 
-test('gate E: 결과 12개 git 정보는 한 호출에 몰아 붙인다', () => {
+test('gate E: 결과 12개 git 정보는 한 호출에 몰아 붙인다', async () => {
   const paths = expectedSearchPaths('업로드').slice(0, 12);
   const samples = [];
   for (let i = 0; i < 3; i++) {
     const startedAt = performance.now();
-    const metadata = loadGitMetadata(paths, { root: REPO });
+    const metadata = await loadGitMetadata(paths, { root: REPO });
     samples.push(performance.now() - startedAt);
     assert.equal(metadata.size, paths.length);
   }
@@ -860,12 +860,12 @@ test('gate E: 결과 12개 git 정보는 한 호출에 몰아 붙인다', () => 
   console.log(`git_batch_min_ms=${fastest.toFixed(1)}`);
 });
 
-test('gate E: git 인자 없는 search는 git 메타데이터 호출 0회다', () => {
+test('gate E: git 인자 없는 search는 git 메타데이터 호출 0회다', async () => {
   let gitMetadataCalls = 0;
   const samples = [];
   for (let i = 0; i < 3; i++) {
     const startedAt = performance.now();
-    toolSearch(
+    await toolSearch(
       { query: '업로드', limit: 12 },
       { loadGit() { gitMetadataCalls += 1; return new Map(); } },
     );
@@ -892,8 +892,8 @@ test('gate E: CLAUDE.md 이력은 git --follow 집계와 같고 최초가 1번�
   assert.ok(rows.at(-1).startsWith('1  '));
 });
 
-test('gate E: range는 줄 수 안내 후 confirm에서 지정 구간만 반환한다', () => {
-  const history = loadFileHistory('CLAUDE.md', { root: REPO });
+test('gate E: range는 줄 수 안내 후 confirm에서 지정 구간만 반환한다', async () => {
+  const history = await loadFileHistory('CLAUDE.md', { root: REPO });
   const range = `${history.length - 1}..${history.length}`;
   const preview = mcpCall('history', { doc: 'CLAUDE.md', range });
   const expectedLines = Number(/diff (\d+)줄/.exec(preview)?.[1]);
@@ -920,7 +920,7 @@ test('gate E: 도구 목록은 map, search, outline, read, history 다섯 개다
   assert.deepEqual(names, ['map', 'search', 'outline', 'read', 'history']);
 });
 
-test('3-7 alias: 자체 픽스처의 직접 히트 없는 질의를 별칭으로 확장하고 사용한 별칭을 표시한다', () => {
+test('3-7 alias: 자체 픽스처의 직접 히트 없는 질의를 별칭으로 확장하고 사용한 별칭을 표시한다', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-alias-'));
   try {
     const aliasesFile = path.join(root, ...ALIASES_PATH.split('/'));
@@ -930,7 +930,7 @@ test('3-7 alias: 자체 픽스처의 직접 히트 없는 질의를 별칭으로
     fs.writeFileSync(path.join(root, 'guide.md'), source);
     assert.equal(source.includes('파일첨부'), false);
 
-    const output = withProjectDir(root, () => toolSearch(
+    const output = await withProjectDir(root, () => toolSearch(
       { query: '파일첨부', limit: 100 },
       { collectPaths: () => ['guide.md'] },
     ));
@@ -942,12 +942,12 @@ test('3-7 alias: 자체 픽스처의 직접 히트 없는 질의를 별칭으로
   }
 });
 
-test('3-7 alias: ALIASES 문서의 직접 히트는 별칭 결과보다 우선하고 별칭으로 표시하지 않는다', () => {
-  withTempProject('docs-alias-priority-', {
+test('3-7 alias: ALIASES 문서의 직접 히트는 별칭 결과보다 우선하고 별칭으로 표시하지 않는다', async () => {
+  await withTempProject('docs-alias-priority-', {
     [ALIASES_PATH]: '- 파일첨부 = 업로드\n',
     '_GUIDE/STORAGE.md': '# 저장 규칙\n\n## 업로드 흐름\n본문\n',
-  }, (root) => {
-    const output = withProjectDir(root, () => toolSearch(
+  }, async (root) => {
+    const output = await withProjectDir(root, () => toolSearch(
       { query: '파일첨부', limit: 100 },
       { collectPaths: () => [ALIASES_PATH, '_GUIDE/STORAGE.md'] },
     ));
@@ -959,15 +959,15 @@ test('3-7 alias: ALIASES 문서의 직접 히트는 별칭 결과보다 우선�
   });
 });
 
-test('3-7 index: DocumentRecord와 출력에 등재·미등재·해당 없음을 구별한다', () => {
-  withTempProject('docs-index-status-', {
+test('3-7 index: DocumentRecord와 출력에 등재·미등재·해당 없음을 구별한다', async () => {
+  await withTempProject('docs-index-status-', {
     '_GUIDE/INDEX.md': '# 목록\n\n- [저장 규칙](STORAGE.md)\n',
     '_GUIDE/README.md': '# 안내\n',
     '_GUIDE/STORAGE.md': '# 저장 규칙\n',
     '_GUIDE/UNLISTED.md': '# unlisted-fixture\n',
     'CLAUDE.md': '# 현관\n',
-  }, (root) => {
-    const byPath = new Map(collectDocuments(root).map((doc) => [doc.path, doc]));
+  }, async (root) => {
+    const byPath = new Map((await collectDocuments(root)).map((doc) => [doc.path, doc]));
     assert.equal(byPath.get('_GUIDE/STORAGE.md')?.indexStatus, '등재');
     assert.equal(byPath.get('_GUIDE/UNLISTED.md')?.indexStatus, '미등재');
     assert.equal(byPath.get('CLAUDE.md')?.indexStatus, '해당 없음');
@@ -985,7 +985,7 @@ test('3-7 index: DocumentRecord와 출력에 등재·미등재·해당 없음을
 
 test('gate F: 별칭 확장과 INDEX 미등재 신호가 최종 출력에 함께 선다', () => {
   const aliasOutput = mcpCall('search', { query: '파일첨부', limit: 100 });
-  assert.ok(aliasOutput.includes('_CRAFT_GUIDE/STORAGE.md'));
+  assert.ok(aliasOutput.includes('_CRAFT_GUIDE/DEPRECATED-STORAGE.md'));
   assert.ok(aliasOutput.includes('별칭: 파일첨부 → 업로드'));
 
   const indexOutput = mcpCall('search', {
@@ -1012,12 +1012,12 @@ test('gate F: 프로젝트 매뉴얼과 _MANUALS INDEX가 다섯 도구와 최�
   assert.ok(manual.includes('만료 또는 조건 불일치 오류'));
 });
 
-test('gate D/H: 전체와 scope 검색 수가 같은 동적 모집단 집계와 같고 두 자릿수 이상 준다', () => {
+test('gate D/H: 전체와 scope 검색 수가 같은 동적 모집단 집계와 같고 두 자릿수 이상 준다', async () => {
   const population = expectedMarkdownPaths();
   const allExpected = expectedSearchPaths('업로드', '', population);
   const scopedExpected = expectedSearchPaths('업로드', '_CRAFT_GUIDE', population);
-  const all = toolSearch({ query: '업로드' }, { collectPaths: () => population });
-  const scoped = toolSearch(
+  const all = await toolSearch({ query: '업로드' }, { collectPaths: () => population });
+  const scoped = await toolSearch(
     { query: '업로드', scope: '_CRAFT_GUIDE', limit: 100 },
     { collectPaths: () => population },
   );
@@ -1032,12 +1032,12 @@ test('gate D/H: 전체와 scope 검색 수가 같은 동적 모집단 집계와 
   console.log(`upload_scope_reduction=${allExpected.length - scopedExpected.length}`);
 });
 
-test('gate D: STORAGE의 헤더 매치는 본문보다 위이고 본문 전용 문서보다 먼저다', () => {
-  withTempProject('docs-search-strength-', {
+test('gate D: STORAGE의 헤더 매치는 본문보다 위이고 본문 전용 문서보다 먼저다', async () => {
+  await withTempProject('docs-search-strength-', {
     '_GUIDE/STORAGE.md': '# STORAGE\n\n## 업로드 흐름 표준\n헤더 본문\n\n## 신규 업로드 기능 체크리스트\n헤더 본문\n\n## 기타\n업로드 본문\n',
     '_GUIDE/BACKEND_STRUCTURE.md': '# 백엔드 구조\n\n## 일반 절\n업로드를 본문에서만 언급합니다.\n',
-  }, (root) => {
-    const output = withProjectDir(root, () => toolSearch(
+  }, async (root) => {
+    const output = await withProjectDir(root, () => toolSearch(
       { query: '업로드', scope: '_GUIDE', limit: 5 },
       { collectPaths: () => ['_GUIDE/STORAGE.md', '_GUIDE/BACKEND_STRUCTURE.md'] },
     ));
@@ -1050,8 +1050,8 @@ test('gate D: STORAGE의 헤더 매치는 본문보다 위이고 본문 전용 �
   });
 });
 
-test('gate D: STORAGE 정확 일치는 대소문자를 무시하고 해당 검색 1위다', () => {
-  withTempProject('docs-search-exact-', {
+test('gate D: STORAGE 정확 일치는 대소문자를 무시하고 해당 검색 1위다', async () => {
+  await withTempProject('docs-search-exact-', {
     '_GUIDE/STORAGE.md': '# 저장 규칙\n\n## 본문\n내용\n',
     '_GUIDE/STORAGE-NOTES.md': '# 저장 메모\n',
   }, (root) => {
@@ -1085,12 +1085,12 @@ test('gate D: limit과 cursor 페이지의 경로·주소가 겹치지 않는다
   console.log(`cursor_overlap=${overlap.length}`);
 });
 
-test('output polish search: 짧은 cursor가 새 프로세스 왕복을 보존하고 옛 형식은 만료 오류다', () => {
+test('output polish search: 짧은 cursor가 새 프로세스 왕복을 보존하고 옛 형식은 만료 오류다', async () => {
   const files = Object.fromEntries(Array.from({ length: 6 }, (_, index) => [
     `docs/${index + 1}.md`,
     `# 문서 ${index + 1}\n\n## cursor-fixture\n본문 ${index + 1}\n`,
   ]));
-  withTempProject('docs-search-cursor-', files, (root) => {
+  await withTempProject('docs-search-cursor-', files, (root) => {
     const args = { query: 'cursor-fixture', sort: 'alphabetical' };
     const first = mcpCall('search', { ...args, limit: 2 }, { projectDir: root });
     const cursor = /^next cursor: (\S+)$/m.exec(first)?.[1];
@@ -1110,20 +1110,21 @@ test('output polish search: 짧은 cursor가 새 프로세스 왕복을 보존�
   });
 });
 
-test('round2 search: 문자열 query는 직접 호출과 MCP 호출의 출력이 바이트 동일하다', () => {
+test('round2 search: 문자열 query는 직접 호출과 MCP 호출의 출력이 바이트 동일하다', async () => {
   const args = { query: '업로드', scope: '_CRAFT_GUIDE', limit: 5 };
-  const direct = toolSearch(args);
+  const direct = await toolSearch(args);
   const throughMcp = mcpCall('search', args);
   assert.equal(throughMcp.replace(/\n$/, ''), direct);
   assert.equal(direct.includes('매치 검색어:'), false);
   console.log(`round2_string_sha256=${createHash('sha256').update(direct).digest('hex')}`);
 });
 
-test('round2 search: query 배열은 단독 검색들의 정확한 합집합이고 문서마다 매치 검색어를 표시한다', () => {
+test('round2 search: query 배열은 단독 검색들의 정확한 합집합이고 문서마다 매치 검색어를 표시한다', async () => {
   const queries = ['마이그레이션', 'migration'];
-  const standalone = new Map(queries.map((query) => [query, allSearchPages({ query }).paths]));
+  const standalone = new Map();
+  for (const query of queries) standalone.set(query, (await allSearchPages({ query })).paths);
   const expectedUnion = new Set(queries.flatMap((query) => [...standalone.get(query)]));
-  const combined = allSearchPages({ query: queries });
+  const combined = await allSearchPages({ query: queries });
   assert.deepEqual([...combined.paths].sort(), [...expectedUnion].sort());
 
   for (const relativePath of combined.paths) {
@@ -1140,7 +1141,7 @@ test('round2 search: 빈 문자열과 빈 배열은 명시적 오류다', () => 
   assert.throws(() => toolSearch({ query: [] }), /query/);
 });
 
-test('gate H: 수집층은 임시 저장소에서도 추적·미추적·무시됨을 나누고 node_modules를 뺀다', () => {
+test('gate H: 수집층은 임시 저장소에서도 추적·미추적·무시됨을 나누고 node_modules를 뺀다', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-tracking-'));
   try {
     fs.mkdirSync(path.join(root, '.claude', 'node_modules'), { recursive: true });
@@ -1156,7 +1157,7 @@ test('gate H: 수집층은 임시 저장소에서도 추적·미추적·무시�
     const added = spawnSync('git', ['add', '.gitignore', 'tracked.md'], { cwd: root, encoding: 'utf8' });
     assert.equal(added.status, 0, added.stderr);
 
-    assert.deepEqual(collectMarkdownEntries(root), [
+    assert.deepEqual(await collectMarkdownEntries(root), [
       { path: '.claude/ignored.md', trackingStatus: 'ignored' },
       { path: 'draft.md', trackingStatus: 'untracked' },
       { path: 'tracked.md', trackingStatus: 'tracked' },
@@ -1166,7 +1167,7 @@ test('gate H: 수집층은 임시 저장소에서도 추적·미추적·무시�
   }
 });
 
-test('수집층은 git index에만 남고 작업트리에서 사라진 md를 건너뛴다', () => {
+test('수집층은 git index에만 남고 작업트리에서 사라진 md를 건너뛴다', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-deleted-'));
   try {
     fs.writeFileSync(path.join(root, 'kept.md'), '# kept\n');
@@ -1177,7 +1178,7 @@ test('수집층은 git index에만 남고 작업트리에서 사라진 md를 건
     assert.equal(added.status, 0, added.stderr);
     fs.unlinkSync(path.join(root, 'renamed-from.md'));
 
-    assert.deepEqual(collectMarkdownEntries(root), [
+    assert.deepEqual(await collectMarkdownEntries(root), [
       { path: 'kept.md', trackingStatus: 'tracked' },
     ]);
   } finally {
@@ -1185,9 +1186,9 @@ test('수집층은 git index에만 남고 작업트리에서 사라진 md를 건
   }
 });
 
-test('gate H: 계획서와 campaigns 문서를 찾고 node_modules는 수집하지 않는다', () => {
+test('gate H: 계획서와 campaigns 문서를 찾고 node_modules는 수집하지 않는다', async () => {
   const entries = expectedMarkdownEntries();
-  const actual = collectMarkdownEntries(REPO);
+  const actual = await collectMarkdownEntries(REPO);
   assert.deepEqual(actual, entries);
   assert.ok(actual.every((entry) => !isNodeModulesPath(entry.path)));
 
@@ -1197,21 +1198,21 @@ test('gate H: 계획서와 campaigns 문서를 찾고 node_modules는 수집하�
 
   const campaign = entries.find((entry) => (
     entry.trackingStatus === 'ignored'
-    && entry.path.startsWith('.claude/campaigns/')
+    && entry.path.startsWith('.claude/mcp-task-campaign/')
   ));
-  assert.ok(campaign, '검색할 campaigns 무시 문서 없음');
+  assert.ok(campaign, '검색할 mcp-task-campaign 무시 문서 없음');
   const query = path.posix.basename(campaign.path).replace(/\.md$/i, '');
-  const campaignOutput = mcpCall('search', { query, scope: '.claude/campaigns', limit: 100 });
+  const campaignOutput = mcpCall('search', { query, scope: '.claude/mcp-task-campaign', limit: 100 });
   assert.ok(campaignOutput.includes(campaign.path));
   console.log(`gate_h_plan=${planPath}`);
   console.log(`gate_h_campaign=${campaign.path}`);
   console.log(`gate_h_documents=${actual.length}`);
 });
 
-test('gate H: map·search·history는 무시 문서를 추적 안 됨으로 알리고 git 메타데이터를 요청하지 않는다', () => {
+test('gate H: map·search·history는 무시 문서를 추적 안 됨으로 알리고 git 메타데이터를 요청하지 않는다', async () => {
   const scope = '.claude/plans/2026-08-16-onboarding-mcp-repo-map';
   let metadataCalls = 0;
-  const searchOutput = toolSearch(
+  const searchOutput = await toolSearch(
     { query: 'onboarding-mcp-repo-map', scope, git: true, limit: 100 },
     { loadGit() { metadataCalls += 1; return new Map(); } },
   );
@@ -1220,11 +1221,11 @@ test('gate H: map·search·history는 무시 문서를 추적 안 됨으로 알�
 
   const mapOutput = mcpCall('map', { path: scope, git: true });
   assert.ok(mapOutput.includes('Git 추적 안 됨 (무시됨)'));
-  const historyOutput = toolHistory({ doc: `${scope}/PLAN.md` });
+  const historyOutput = await toolHistory({ doc: `${scope}/PLAN.md` });
   assert.ok(historyOutput.includes('Git 추적 안 됨 (무시됨)'));
 });
 
-test('gate H: 자체 추적 픽스처의 문자열 검색 출력은 독립 구성한 기대값과 바이트가 같다', () => {
+test('gate H: 자체 추적 픽스처의 문자열 검색 출력은 독립 구성한 기대값과 바이트가 같다', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-tracked-search-'));
   try {
     const relativePath = 'TRACKED.md';
@@ -1242,7 +1243,7 @@ test('gate H: 자체 추적 픽스처의 문자열 검색 출력은 독립 구�
       '  [all] 업로드 지침  4줄  ← 헤더',
       '  [1] 업로드  2줄  ← 헤더',
     ].join('\n');
-    const actual = withProjectDir(root, () => toolSearch(
+    const actual = await withProjectDir(root, () => toolSearch(
       { query: '업로드', limit: 5 },
       { collectPaths: () => [relativePath] },
     ));

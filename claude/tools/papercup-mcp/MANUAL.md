@@ -85,8 +85,14 @@ peer_inbox (number? unread_only? query?)    peer_mark (number, read)
 
 ## 설치
 
-`.mcp.json`에 등록됨(프로젝트 스코프, 상대경로). 도구 노출은 새 세션부터, 서버 코드 수정 후엔
-MCP 재연결(/mcp) 필요. MCP 미지원 환경에서는 `node .claude/tools/mcp-call.mjs papercup <도구>`로 호출.
+`.mcp.json`·`.codex/config.toml`에 등록됨(프로젝트 스코프, 상대경로). 도구 노출은 새 세션부터, 서버 코드
+수정 후엔 MCP 재연결(/mcp)이나 `shared_process`의 `restart` 필요. MCP 미지원 환경에서는
+`node .claude/tools/mcp-call.mjs papercup <도구>`로 호출.
+
+등록은 중계(`.claude/tools/mcp-relay/run.sh`)를 거쳐 실행한다. 세션마다 작은 중계가 실행되고, 도구의 일은
+프로젝트 폴더마다 한 벌만 실행되는 공유 프로세스(`server.mjs --shared`)가 한다. 도구 이름과 인자는 같고
+`shared_process` 도구가 하나 더 보인다. 응답하지 않을 때 할 일과 세션마다 node 로 실행하던 방식으로
+되돌리는 법은 [mcp-relay 매뉴얼](../mcp-relay/MANUAL.md)에 있다.
 
 같은 머신에서 시험하려면 `PAPERCUP_DIR`(상태 폴더)·`PAPERCUP_PORT`(UDP 포트)를 다르게 주어
 귀 두 개를 띄운다. 평소엔 기본값(`.claude/mcp-papercup/`, 47777).

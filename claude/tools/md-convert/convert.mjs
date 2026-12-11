@@ -8,8 +8,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+
+// Chrome 인쇄는 몇 초 걸린다. 공유 프로세스는 여러 세션의 요청을 함께 받으므로, 끝날 때까지 프로세스를
+// 멈춰 기다리면(execFileSync) 그동안 다른 세션의 호출이 모두 기다린다. 기다리지 않는 호출로 실행한다.
+const execFileAsync = promisify(execFile);
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 // Chrome 경로는 환경변수로 덮어쓸 수 있다 (다른 기계 이식용)
@@ -67,7 +72,8 @@ function htmlShell(bodyHtml, { title, landscape }) {
 }
 
 // 본체 — MCP server.mjs가 이 함수를 그대로 재사용한다 (변환 로직 중복 구현 금지)
-export function convertFiles({ files, topic, landscape = false, out }) {
+// Promise 를 돌려준다. 여러 파일은 지금처럼 순서대로 하나씩 변환한다.
+export async function convertFiles({ files, topic, landscape = false, out }) {
   if (!files?.length) throw new Error('변환할 md 파일 경로를 하나 이상 주세요.');
   if (!out && !topic) throw new Error('--topic <주제> 또는 --out <폴더>가 필요합니다 (산출 폴더 결정용).');
   if (!fs.existsSync(CHROME)) {
@@ -90,10 +96,10 @@ export function convertFiles({ files, topic, landscape = false, out }) {
       const outPdf = path.join(outDir, `${base}.pdf`);
       fs.writeFileSync(tmpHtml, htmlShell(body, { title: base, landscape }));
       try {
-        execFileSync(CHROME, [
+        await execFileAsync(CHROME, [
           '--headless', '--disable-gpu', '--no-pdf-header-footer',
           `--print-to-pdf=${outPdf}`, tmpHtml,
-        ], { stdio: 'pipe' });
+        ]);
       } catch (e) {
         throw new Error(`인쇄 실패 (${file}): ${e.message.split('\n')[0]}`);
       }
@@ -109,7 +115,7 @@ export function convertFiles({ files, topic, landscape = false, out }) {
 }
 
 // CLI
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   const files = [];
   const opt = { landscape: false };
@@ -121,7 +127,7 @@ function main() {
     else files.push(a);
   }
   try {
-    const { outDir, results } = convertFiles({ files, ...opt });
+    const { outDir, results } = await convertFiles({ files, ...opt });
     for (const r of results) console.log(`생성: ${r.pdf} (${(r.bytes / 1024).toFixed(1)} KB)`);
     console.log(`완료 — ${results.length}개, 폴더: ${outDir}`);
   } catch (e) {

@@ -18,6 +18,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+// 세션 ID 는 요청을 보낸 세션의 값으로 읽는다. 공유 방식에서는 한 프로세스가 여러 세션의 요청을 받으므로
+// 프로세스 환경변수를 읽으면 처음 켠 세션(또는 빈 값)의 폴더에 쓰게 되고, 훅은 그 폴더를 자기 세션으로 읽지 않는다.
+// stdio 방식에서는 지금처럼 환경변수 CLAUDE_CODE_SESSION_ID 의 값이다. 이 파일의 sessionId() 와 이름이 겹쳐 바꿔 부른다.
+import { serve as serveShared, sessionId as requestSessionId } from '../mcp-relay/shared.mjs';
 
 const log = (...a) => process.stderr.write(`[reminder-mcp] ${a.join(' ')}\n`);
 
@@ -41,7 +45,7 @@ function alwaysDir() {
 // 세션 id가 없으면 켜지도 끄지도 못한다. 조용히 넘어가면 "켠 줄 알았는데 안 켜진" 상태가 되므로
 // 정직하게 실패시킨다 (hook.mjs가 참조 깨짐을 침묵 대신 명시 출력하는 것과 같은 방침).
 function sessionId() {
-  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const sid = requestSessionId();
   if (!sid) {
     throw new Error(
       'CLAUDE_CODE_SESSION_ID 가 없어 어느 세션인지 알 수 없습니다. 리마인드를 켜지 않았습니다.\n' +
@@ -437,7 +441,7 @@ function toolList({ all } = {}) {
   }
 
   if (all) {
-    const mine = process.env.CLAUDE_CODE_SESSION_ID || '';
+    const mine = requestSessionId() || '';
     const sessions = listAllSessions();
     out.push(`전체 세션 (${sessions.length}개):`);
     if (!sessions.length) out.push('  (켜둔 세션 없음)');
@@ -625,54 +629,18 @@ const DISPATCH = {
   reminder_list: toolList,
 };
 
-// ── MCP stdio (JSON-RPC 2.0, newline-delimited) ───────────────
-
-function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
-function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function replyErr(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-
-function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    return reply(id, {
-      protocolVersion: params?.protocolVersion || '2025-06-18',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'reminder-mcp', version: '0.1.0' },
-    });
-  }
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
-  if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: TOOLS });
-  if (method === 'tools/call') {
-    const fn = DISPATCH[params?.name];
-    if (!fn) return reply(id, { content: [{ type: 'text', text: `알 수 없는 도구: ${params?.name}` }], isError: true });
-    try {
-      const text = fn(params.arguments || {});
-      return reply(id, { content: [{ type: 'text', text }] });
-    } catch (e) {
-      return reply(id, { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true });
-    }
-  }
-  if (id != null) return replyErr(id, -32601, `Method not found: ${method}`);
-}
-
+// ── MCP 입출력 ────────────────────────────────────────────────
+// 입출력은 공통 모듈(../mcp-relay/shared.mjs)이 맡는다. 인자 없이 실행하면 지금처럼 stdio 방식,
+// --shared 로 실행하면 여러 세션이 함께 쓰는 공유 방식이다. 이 도구의 글과 기본값은 공통 모듈의 기본값과 같다.
+// 시작 로그에는 세션 ID 를 적지 않는다 — 공유 방식에서는 시작하는 시점에 정해진 세션이 없다.
 function serve() {
-  let buf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { log('parse fail:', line.slice(0, 120)); continue; }
-      try { handle(msg); } catch (e) { log('handle error:', e.message); }
-    }
+  serveShared({
+    serverInfo: { name: 'reminder-mcp', version: '0.1.0' },
+    tools: TOOLS,
+    dispatch: DISPATCH,
+    log,
+    startedLog: () => `started. projectDir=${projectDir()}`,
   });
-  process.stdin.on('end', () => process.exit(0));
-  log(`started. projectDir=${projectDir()} session=${process.env.CLAUDE_CODE_SESSION_ID || '<unset>'}`);
 }
 
 // 직접 실행일 때만 stdio 서버로 뜬다. import 하면 아래 함수들만 노출 (테스트용).
