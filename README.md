@@ -15,6 +15,7 @@ claude/          ~/.claude/ 의 미러 (관리 대상만)
 manifest.sh      관리 대상·제외 목록 (두 스크립트의 단일 원천)
 install.sh       레포 → 홈 설치 (+ codex 규칙 연결)
 update.sh        홈 → 레포 수집
+SYNC.md          작업 레포에서 고친 도구를 홈으로 옮기는 순서
 LEGACY/          은퇴한 스킬·자료 보관
 ```
 
@@ -53,6 +54,7 @@ cd my-dot-claude
 2. `./update.sh` — 관리 대상만 레포로 수집된다 (`--dry-run`으로 미리보기 가능).
 3. `git diff`로 확인하고 커밋·푸시한다. 스크립트는 절대 커밋하지 않는다.
 
+- 도구를 작업 레포에서 먼저 고쳤다면, 1번 전에 [SYNC.md](SYNC.md)의 순서대로 홈으로 옮깁니다.
 - 홈에서 지운 파일은 수집 때 레포에서도 지워진다(미러). 삭제 확정은 커밋이 한다.
 - 외부에서 받은 스킬은 수집하지 않는다 — 새로 받으면 `manifest.sh`의
   `SKILL_EXCLUDES`에 이름을 추가한다. Claude 앱이 동기화하는 `synced/`·`.trash/`도 여기서 뺀다.
